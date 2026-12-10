@@ -861,6 +861,8 @@ services:
       Auth__OpaqueSetupFile: /app/secrets/opaque-setup.json
       Auth__ServerIdentityFile: /app/secrets/server-identity.json
       Auth__PublicOrigins__0: https://$GATEWAY_DOMAIN
+      # While the server has no owner, only the one-time invite in this file registers the first account.
+      Auth__OwnerClaimFile: /app/secrets/owner-claim
       Auth__SessionDays: "90"
       Auth__SessionIdleDays: "30"
       Auth__PasswordCheckDays: "14"
@@ -1342,6 +1344,11 @@ cmd_status() {
   if [[ $DISTORTION_KEYHOLDER != on ]]; then say "  ${DIM}keyholder   not set up (distortion keyholder)${R}"; fi
   say ""
   if curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1; then ok "Gateway ready"; else warn "Gateway not ready"; fi
+  local code
+  code=$(owner_code)
+  if [[ -n $code ]]; then
+    warn "No owner yet. Owner invite (works once): https://$GATEWAY_DOMAIN/invite#t=$code"
+  fi
   public_checks
   if [[ -f $DS_DIR/state/history.log ]]; then
     say ""; say "  ${B}Recent events${R}"
@@ -1379,24 +1386,36 @@ cmd_uninstall() {
 
 # ================================================================ install
 
+owner_code() { # the owner invite while the server has no owner, else nothing
+  local f="$DS_DIR/secrets/owner-claim"
+  if [[ -s $f ]]; then tr -d '[:space:]' <"$f"; fi
+}
+
 show_claim() {
-  local f="$DS_DIR/secrets/owner-claim" i code=""
+  local i code=""
   for ((i = 0; i < 15; i++)); do
-    if [[ -s $f ]]; then code=$(tr -d '[:space:]' <"$f"); break; fi
+    code=$(owner_code)
+    if [[ -n $code ]]; then break; fi
     sleep 2
   done
   step "Make yourself the owner"
-  say "  1. Install the Distortion app on your computer."
-  say "  2. Add a server:  ${B}https://$GATEWAY_DOMAIN${R}"
-  say "  3. Create your account."
   if [[ -n $code ]]; then
-    say "     When it asks for the owner code, enter:  ${B}${GRN}$code${R}"
-    say "     The code works once. Until it is used, nobody else can become the owner."
+    say "  Your one-time owner invite:"
+    say ""
+    say "    ${B}${GRN}https://$GATEWAY_DOMAIN/invite#t=$code${R}"
+    say ""
+    say "  Open it in a browser on your computer: it opens the Distortion app (or shows how to get it) and"
+    say "  creates your account as the server's owner. In the app you can also add the server"
+    say "  ${B}https://$GATEWAY_DOMAIN${R} yourself and paste this as the invite code:  ${B}$code${R}"
+    say "  It works once, and until it is used nobody else can register. Lost it? Run: distortion status"
   else
-    warn "This version has no owner code yet: the first account created becomes the owner."
+    say "  1. Install the Distortion app on your computer."
+    say "  2. Add a server:  ${B}https://$GATEWAY_DOMAIN${R}"
+    say "  3. Create your account."
+    warn "This gateway version has no owner invite: the first account created becomes the owner."
     warn "Create yours right now, before anyone else finds the server."
   fi
-  say "  4. Then run ${B}distortion keyholder${R} to set up the chat key holder (a second, service account)."
+  say "  Then run ${B}distortion keyholder${R} to set up the chat key holder (a second, service account)."
 }
 
 closing() {

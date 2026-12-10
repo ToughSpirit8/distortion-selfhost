@@ -70,7 +70,7 @@ Open these in your hosting provider's firewall. If `ufw` is active on the server
 
 ## After installing
 
-1. **Become the owner.** Install the Distortion app, add your server (`https://gateway.…`) and create your account. If the installer showed an owner code, enter it when asked. If it didn't, the first account created becomes the owner, so create yours straight away.
+1. **Become the owner.** The installer prints a one-time owner invite, `https://gateway.…/invite#t=…`. Open it on your computer: it opens the Distortion app and creates your account as the owner. You can also add the server in the app and paste the code part as the invite code. Until the invite is used, nobody else can register. If you lose it, `sudo distortion status` shows it again. A restart before you use it makes a new one.
 2. **Set up the chat key holder.** Create a second account in the app for it, not your own (for example with the login `keys`). Then run `sudo distortion keyholder` and enter that login and password. The key holder stays online and keeps the public text channels readable on new devices.
 3. **Back up the keys.** Copy `/opt/distortion/secrets/` somewhere safe, away from the server. It holds the database key, the sign-in keys and the server's identity. Without it nothing can be recovered. The nightly data copies deliberately leave these keys out.
 4. **Optional: list your server publicly.** In the app, open Server settings → Discovery.
