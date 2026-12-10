@@ -77,8 +77,8 @@ Your hosting provider's own firewall is outside the server, so the script handle
 ## After installing
 
 1. **Become the owner.** The installer prints a one-time owner invite, `https://gateway.…/invite#t=…`. Open it on your computer: it opens the Distortion app and creates your account as the owner. You can also add the server in the app and paste the code part as the invite code. Until the invite is used, nobody else can register. If you lose it, `sudo distortion status` shows it again. A restart before you use it makes a new one.
-2. **Set up the chat key holder.** Create a second account in the app for it, not your own (for example with the login `keys`). Then run `sudo distortion keyholder` and enter that login and password. The key holder stays online and keeps the public text channels readable on new devices.
-3. **Back up the keys.** Run `sudo distortion export-keys`. It makes one password-protected file of `/opt/distortion/secrets/` (the database key, the sign-in keys and the server's identity) plus your settings, and shows the `scp` command to copy it to your computer. Without these keys nothing can be recovered, and the nightly data copies deliberately leave them out.
+2. **The chat key holder sets itself up.** Within a minute of your registration it registers its own service account (`keys`) with a one-time invite the server gives it, and from then on keeps the public text channels' encryption keys. New members can read the channels at once, even when nobody else is online. `sudo distortion status` shows when it's ready. It runs from the gateway's own image, holds the keys in its own process and folder, and never sees the server's `secrets/`. You don't need to do anything.
+3. **Back up the keys.** Run `sudo distortion export-keys`. It makes one password-protected file of `/opt/distortion/secrets/` (the database key, the sign-in keys and the server's identity), the key holder's account and your settings, and shows the `scp` command to copy it to your computer. Without these keys nothing can be recovered, and the nightly data copies deliberately leave them out.
 4. **Optional: list your server publicly.** In the app, open Server settings → Discovery.
 
 ## Updates and backups
@@ -87,7 +87,7 @@ Each night at the time you chose, the server:
 
 1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night.
 2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
-3. **Checks Docker Hub** for each part of Distortion. The gateway, p2p and key holder follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
+3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs) and p2p follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
 4. **If a part has a new image:** it downloads it first, copies the data again, restarts, and checks every service.
 5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
 
@@ -123,7 +123,6 @@ After installing, run these as root (`sudo`):
 | `distortion update` | Update now. If a call is live, it refuses unless you add `--now` |
 | `distortion rollback` | Go back to the version before the last update, with its data |
 | `distortion backup` | Copy the data now (a few seconds of downtime) |
-| `distortion keyholder` | Set up the chat key holder account |
 | `distortion export-keys` | A password-protected copy of the server's keys, to keep on another computer |
 | `distortion ipwatch` | Follow a change of the public address. A timer runs it when address watching is on |
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |

@@ -5,10 +5,11 @@
 #   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash
 #
 # After installing, the same script is /usr/local/bin/distortion:
-#   distortion status | update | check | rollback | backup | keyholder | autoupdate | apply | self-update | uninstall
+#   distortion status | update | check | rollback | backup | autoupdate | apply | self-update | export-keys | uninstall
 #
 # How updates work: every component is an image on Docker Hub, followed by its tag:
-#   docker.io/toughspirit/distortion-{gateway,p2p,keyholder}:main   (DS_TAG=develop for test servers)
+#   docker.io/toughspirit/distortion-{gateway,p2p}:main   (DS_TAG=develop for test servers); the chat key holder
+#   runs the gateway's image (command keyholder) and enrols itself once the owner has registered
 #   evoluhq/relay, livekit/livekit-server, livekit/caddyl4 at the fixed versions production runs
 # The server runs each one pinned by digest (/opt/distortion/state/images.env). A systemd timer runs
 # `distortion nightly` at the owner's time: when no call is live it backs up the data (a cold copy, a few
@@ -25,7 +26,9 @@ DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
 DS_IMAGE_BASE="${DS_IMAGE_BASE:-docker.io/toughspirit}"
 DS_TAG="${DS_TAG:-main}"
-COMPONENTS=(gateway chat-relay p2p livekit caddy keyholder)
+# Images to pin. The chat key holder runs the gateway's image (command keyholder), so it updates with the gateway.
+COMPONENTS=(gateway chat-relay p2p livekit caddy)
+# Containers that write data: stopped for a cold copy of it.
 WRITERS=(gateway chat-relay p2p keyholder)
 
 ASSUME_YES=0
@@ -141,7 +144,7 @@ choose() {
 # ================================================================ settings files
 
 # Defaults; the installer's answers and /opt/distortion/.env replace them.
-DISTORTION_TLS="" DISTORTION_KEYHOLDER=off DISTORTION_AUTO_UPDATE="" DISTORTION_UPDATE_TIME="" DISTORTION_UPDATE_TIMEZONE=""
+DISTORTION_TLS="" DISTORTION_AUTO_UPDATE="" DISTORTION_UPDATE_TIME="" DISTORTION_UPDATE_TIMEZONE=""
 GATEWAY_DOMAIN="${GATEWAY_DOMAIN:-}" LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}" TURN_DOMAIN="${TURN_DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}" LIVEKIT_KEYS="" NODE_PUBLIC_IP="${NODE_PUBLIC_IP:-}" RTC_INTERFACE="${RTC_INTERFACE:-}"
 BEHIND_NAT=0
@@ -191,7 +194,6 @@ comp_pin() { local v; v="PIN_$(comp_var "$1")"; printf '%s' "${!v:-}"; }
 comp_enabled() {
   case $1 in
     caddy) [[ $DISTORTION_TLS == caddy ]] ;;
-    keyholder) [[ $DISTORTION_KEYHOLDER == on ]] ;;
     *) return 0 ;;
   esac
 }
@@ -246,7 +248,6 @@ quarantined() { grep -qxF "$1" "$DS_DIR/state/quarantine" 2>/dev/null; }
 dc() {
   local profiles=""
   if [[ $DISTORTION_TLS == caddy ]]; then profiles=tls; fi
-  if [[ $DISTORTION_KEYHOLDER == on ]]; then profiles=${profiles:+$profiles,}keyholder; fi
   COMPOSE_PROFILES=$profiles docker compose --project-name distortion --project-directory "$DS_DIR" \
     -f "$DS_DIR/compose.yml" --env-file "$DS_DIR/.env" --env-file "$DS_DIR/state/images.env" "$@"
 }
@@ -257,9 +258,23 @@ container_ok() {
   [[ $st == "running healthy" || $st == "running none" ]]
 }
 
+# The key holder is unhealthy by design until the owner has registered and it has enrolled: it counts while running.
+keyholder_running() { [[ $(docker inspect -f '{{.State.Status}}' distortion-keyholder 2>/dev/null) == running ]]; }
+
+# keyholder_state -> one line on the key holder (its health check answers healthy once it has enrolled)
+keyholder_state() {
+  local health
+  health=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' distortion-keyholder 2>/dev/null) || health=""
+  if [[ $health == "running healthy" ]]; then printf 'enrolled, keeping the text channels'"'"' keys'
+  elif [[ $health != running* ]]; then printf 'not running (docker logs distortion-keyholder)'
+  elif [[ -n $(owner_code) ]]; then printf 'waiting for the owner to register'
+  else printf 'setting itself up (docker logs distortion-keyholder if this lasts)'; fi
+}
+
 stack_healthy() {
   local c
   while IFS= read -r c; do container_ok "distortion-$c" || return 1; done < <(enabled_components)
+  keyholder_running || return 1
   curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1 || return 1
   curl -fsS --max-time 5 http://127.0.0.1:7880/ >/dev/null 2>&1 || return 1
 }
@@ -276,6 +291,7 @@ wait_healthy() {
 unhealthy_list() {
   local c out=()
   while IFS= read -r c; do container_ok "distortion-$c" || out+=("$c"); done < <(enabled_components)
+  keyholder_running || out+=(keyholder)
   printf '%s' "${out[*]:-}"
 }
 
@@ -876,7 +892,6 @@ write_env() {
     echo "# Written by distortion $SCRIPT_VERSION on $(date -u +%Y-%m-%dT%H:%M:%SZ). Mode 600: keep it private."
     echo "# After editing, run: distortion apply"
     echo "DISTORTION_TLS=$DISTORTION_TLS"
-    echo "DISTORTION_KEYHOLDER=$DISTORTION_KEYHOLDER"
     echo "DISTORTION_AUTO_UPDATE=$DISTORTION_AUTO_UPDATE"
     echo "DISTORTION_UPDATE_TIME=$DISTORTION_UPDATE_TIME"
     echo "DISTORTION_UPDATE_TIMEZONE=$DISTORTION_UPDATE_TIMEZONE"
@@ -954,7 +969,6 @@ render_all() {
   render_livekit
   if [[ $DISTORTION_TLS == caddy ]]; then render_caddy; else rm -f "$DS_DIR/config/caddy.yaml"; fi
   render_compose
-  [[ -f $DS_DIR/keyholder.env ]] || install -m 600 /dev/null "$DS_DIR/keyholder.env"
 }
 
 render_livekit() {
@@ -1125,6 +1139,8 @@ services:
       Auth__PublicOrigins__0: https://$GATEWAY_DOMAIN
       # While the server has no owner, only the one-time invite in this file registers the first account.
       Auth__OwnerClaimFile: /app/secrets/owner-claim
+      # Once the owner exists, the one-time invite the chat key holder registers its own account with.
+      Auth__KeyholderClaimFile: /app/claims/keyholder-claim
       Auth__SessionDays: "90"
       Auth__SessionIdleDays: "30"
       Auth__PasswordCheckDays: "14"
@@ -1149,6 +1165,7 @@ services:
     volumes:
       - $DS_DIR/data/gateway:/app/data
       - $DS_DIR/secrets:/app/secrets
+      - $DS_DIR/claims:/app/claims
 $hosts
     ports:
       - "127.0.0.1:8082:8080"
@@ -1236,34 +1253,34 @@ $hosts
       - $DS_DIR/data/caddy:/data
     logging: *logging
 
+  # The chat key holder: the gateway's own image as a process of its own. It registers its own account with the
+  # one-time invite the gateway leaves in claims/ once the owner exists, then keeps the public text channels' keys.
+  # It never sees secrets/, and the gateway never holds chat keys.
   keyholder:
-    image: \${PIN_KEYHOLDER:-none}
-    profiles: [keyholder]
+    image: \${PIN_GATEWAY:?run distortion update}
+    command: [keyholder]
     container_name: distortion-keyholder
     restart: unless-stopped
     stop_grace_period: 45s
-    env_file:
-      - $DS_DIR/keyholder.env
     environment:
       KEYHOLDER_GATEWAY_URL: http://gateway:8080
       KEYHOLDER_REALM_ORIGIN: https://$GATEWAY_DOMAIN
-      NODE_OPTIONS: --max-old-space-size=48 --max-semi-space-size=4
+      KEYHOLDER_CLAIM_FILE: /claims/keyholder-claim
+      KEYHOLDER_DATA_DIR: /app/data
     volumes:
-      - $DS_DIR/data/keyholder:/data
+      - $DS_DIR/data/keyholder:/app/data
+      - $DS_DIR/claims:/claims:ro
     read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    healthcheck:
-      test: [CMD, wget, -qO-, http://127.0.0.1:4010/health]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
-    mem_limit: 128m
-    memswap_limit: 128m
+    mem_limit: 192m
+    memswap_limit: 192m
     pids_limit: 64
     logging: *logging
     networks: [keyholder]
+    depends_on: [gateway]
 
 networks:
   default: {}
@@ -1280,13 +1297,14 @@ EOF
 
 prepare_dirs() {
   local d
-  for d in data/gateway data/relay data/keyholder data/p2p data/caddy secrets snapshots state config; do
+  for d in data/gateway data/relay data/keyholder data/p2p data/caddy secrets claims snapshots state config; do
     mkdir -p "$DS_DIR/$d"
   done
-  chown 1654:1654 "$DS_DIR/data/gateway" "$DS_DIR/secrets"
-  chown 1000:1000 "$DS_DIR/data/relay" "$DS_DIR/data/keyholder"
+  # The gateway and the key holder run as uid 1654: claims/ is the one folder they share.
+  chown 1654:1654 "$DS_DIR/data/gateway" "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder"
+  chown 1000:1000 "$DS_DIR/data/relay"
   chown 10001:10001 "$DS_DIR/data/p2p"
-  chmod 700 "$DS_DIR/secrets" "$DS_DIR/snapshots" "$DS_DIR/state"
+  chmod 700 "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder" "$DS_DIR/snapshots" "$DS_DIR/state"
 }
 
 # ================================================================ self install and the nightly timer
@@ -1421,7 +1439,8 @@ cmd_export_keys() {
   [[ $REPLY == "$pass" ]] || die "The passwords differ."
   out="/root/distortion-keys-$GATEWAY_DOMAIN-$(date -u +%Y%m%d).tar.enc"
   umask 077
-  tar -C "$DS_DIR" -cf - secrets .env keyholder.env |
+  # secrets/: the server's keys; data/keyholder: the key holder's account and channel keys; .env: the settings.
+  tar -C "$DS_DIR" -cf - secrets data/keyholder .env |
     openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass fd:4 -out "$out" 4<<<"$pass"
   chmod 600 "$out"
   ok "$out"
@@ -1579,46 +1598,8 @@ cmd_rollback() {
   roll_back "$DS_DIR/snapshots/$snap"
 }
 
-# ================================================================ commands: keyholder, autoupdate, apply, self-update
+# ================================================================ commands: autoupdate, apply, self-update
 
-cmd_keyholder() {
-  require_installed
-  step "Chat key holder"
-  say "  The key holder is an account of your server that stays online and keeps the public text channels'"
-  say "  key, so members can read them on a new device without waiting for someone else to be online."
-  say "  1. In the Distortion app, create a NEW account for it (not yours), e.g. login 'keys'."
-  say "  2. Enter that account's login and password here. They stay on this server ($DS_DIR/keyholder.env)."
-  ask "Login of the key holder account" ""
-  local login=$REPLY
-  [[ $login =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "Use letters, digits, '.', '_' or '-' for the login."
-  ask_secret "Its password" ""
-  local pass=$REPLY
-  [[ -n $pass && $pass != *"'"* && $pass != *$'\n'* ]] || die "The password must not be empty or contain a single quote (')."
-  umask 077
-  printf "KEYHOLDER_LOGIN=%s\nKEYHOLDER_PASSWORD='%s'\n" "$login" "$pass" >"$DS_DIR/keyholder.env"
-  chmod 600 "$DS_DIR/keyholder.env"
-  lock_or_die
-  set_env_key DISTORTION_KEYHOLDER on
-  local pin
-  pin=$(target_pin keyholder) || die "Could not find the key holder image $(comp_ref keyholder)."
-  docker pull -q "$pin" >/dev/null
-  # shellcheck disable=SC2034 # read through write_pins' name reference
-  local -A kpins=()
-  local c
-  for c in "${COMPONENTS[@]}"; do kpins[$c]=$(comp_pin "$c"); done
-  # shellcheck disable=SC2034
-  kpins[keyholder]=$pin
-  write_pins kpins
-  load_pins
-  render_all
-  dc up -d keyholder >/dev/null
-  local t
-  for ((t = 0; t < 120; t += 5)); do
-    if container_ok distortion-keyholder; then ok "The key holder signed in and is running"; history_log "keyholder enabled"; return; fi
-    sleep 5
-  done
-  warn "The key holder is not healthy yet. Check the login and password: docker logs distortion-keyholder"
-}
 
 cmd_autoupdate() { # on|off|time HH:MM [TZ]
   require_installed
@@ -1697,7 +1678,11 @@ cmd_status() {
     if container_ok "distortion-$c"; then ok "$(printf '%-11s' "$c") ${pin:0:12}"
     else warn "$(printf '%-11s' "$c") not healthy  ${pin:0:12}"; fi
   done < <(enabled_components)
-  if [[ $DISTORTION_KEYHOLDER != on ]]; then say "  ${DIM}keyholder   not set up (distortion keyholder)${R}"; fi
+  if [[ $(docker inspect -f '{{.State.Health.Status}}' distortion-keyholder 2>/dev/null) == healthy ]]; then
+    ok "$(printf '%-11s' keyholder) $(keyholder_state)"
+  else
+    warn "$(printf '%-11s' keyholder) $(keyholder_state)"
+  fi
   say ""
   if curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1; then ok "Gateway ready"; else warn "Gateway not ready"; fi
   local code
@@ -1722,7 +1707,7 @@ cmd_uninstall() {
     /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer
   systemctl daemon-reload >/dev/null 2>&1 || true
   if [[ -f $DS_DIR/compose.yml && -f $DS_DIR/state/images.env ]]; then
-    DISTORTION_KEYHOLDER=on DISTORTION_TLS=caddy dc down --remove-orphans >/dev/null 2>&1 || true
+    DISTORTION_TLS=caddy dc down --remove-orphans >/dev/null 2>&1 || true
   fi
   local ids
   ids=$(docker ps -aq --filter "label=com.docker.compose.project=distortion" 2>/dev/null || true)
@@ -1772,7 +1757,9 @@ show_claim() {
     warn "This gateway version has no owner invite: the first account created becomes the owner."
     warn "Create yours right now, before anyone else finds the server."
   fi
-  say "  Then run ${B}distortion keyholder${R} to set up the chat key holder (a second, service account)."
+  say "  Once you are the owner, the chat key holder sets itself up within a minute: it registers its own"
+  say "  service account (\"keys\") and keeps the text channels' keys, so new members can read them at once."
+  say "  ${B}sudo distortion status${R} shows when it is ready."
 }
 
 closing() {
@@ -1884,7 +1871,6 @@ After installing (as root):
   distortion update [--now]      update now; --now even during a call
   distortion rollback            back to the version before the last update, with its data
   distortion backup [--now]      copy the data now (a few seconds of downtime)
-  distortion keyholder           set up the chat key holder account
   distortion export-keys         a password-protected copy of the server's keys, to keep elsewhere
   distortion ipwatch             follow a change of the public address (run by a timer when turned on)
   distortion autoupdate on|off|time HH:MM [Zone]
@@ -1903,7 +1889,7 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --now) NOW=1 ;;
       -h|--help|help) usage; return ;;
-      install|status|check|update|nightly|rollback|backup|keyholder|autoupdate|apply|self-update|uninstall|ipwatch|export-keys)
+      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys)
         if [[ ${#rest[@]} == 0 && $cmd == install && $arg != install ]]; then cmd=$arg; else rest+=("$arg"); fi ;;
       *) if [[ $cmd == autoupdate ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
     esac
@@ -1911,7 +1897,7 @@ main() {
   trap 'on_error $LINENO' ERR
   open_tty
   case $cmd in
-    install|rollback|keyholder|uninstall|self-update|export-keys)
+    install|rollback|uninstall|self-update|export-keys)
       if [[ $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
         die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
       fi ;;
@@ -1925,7 +1911,6 @@ main() {
     nightly) cmd_nightly ;;
     rollback) cmd_rollback ;;
     backup) cmd_backup ;;
-    keyholder) cmd_keyholder ;;
     autoupdate) cmd_autoupdate "${rest[@]}" ;;
     apply) cmd_apply ;;
     self-update) cmd_self_update ;;
