@@ -88,6 +88,31 @@ ask_secret() {
   REPLY=${ans:-$def}
 }
 
+# ask_opt "Question" "default" [secret] -> REPLY, which may stay empty (Enter skips; unattended: the default)
+ask_opt() {
+  local prompt=$1 def=${2-} secret=${3:-0} ans
+  if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then
+    REPLY=$def
+    if [[ -n $def && $secret == 0 ]]; then say "  $prompt: $def"; fi
+    return
+  fi
+  if [[ -n $def && $secret == 0 ]]; then printf '%s  %s %s[%s]%s: ' "$B" "$prompt" "$DIM" "$def" "$R" >&2
+  else printf '%s  %s%s: ' "$B" "$prompt" "$R" >&2; fi
+  if [[ $secret == 1 ]]; then IFS= read -rs ans <&3 || die "No input."; printf '\n' >&2
+  else IFS= read -r ans <&3 || die "No input."; fi
+  REPLY=${ans:-$def}
+}
+
+# json_eval 'python expression over d' < json -> the value, or nothing (the provider APIs; needs python3)
+json_eval() {
+  python3 -c 'import json, sys
+try:
+    v = eval(sys.argv[1], {"d": json.load(sys.stdin)})
+except Exception:
+    v = ""
+print("" if v is None else v)' "$1"
+}
+
 # confirm "Question" y|n -> status
 confirm() {
   local def=${2:-y} hint ans
@@ -120,6 +145,8 @@ DISTORTION_TLS="" DISTORTION_KEYHOLDER=off DISTORTION_AUTO_UPDATE="" DISTORTION_
 GATEWAY_DOMAIN="${GATEWAY_DOMAIN:-}" LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}" TURN_DOMAIN="${TURN_DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}" LIVEKIT_KEYS="" NODE_PUBLIC_IP="${NODE_PUBLIC_IP:-}" RTC_INTERFACE="${RTC_INTERFACE:-}"
 BEHIND_NAT=0
+DOMAIN_KIND="" DUCKDNS_SUB="" DUCKDNS_TOK="" CLOUDFLARE_TOKEN=""
+DISTORTION_IP_WATCH=off DISTORTION_DUCKDNS_NAME="" DISTORTION_DUCKDNS_TOKEN="" DISTORTION_CLOUDFLARE_TOKEN=""
 
 # load_kv file: KEY=VALUE lines into variables, only the names this script writes. Values are never evaluated.
 load_kv() {
@@ -412,14 +439,19 @@ install_docker() {
 
 # ================================================================ questions
 
-detect_network() {
-  step "Network"
-  local u ip="" dev
+public_ip() { # the address the internet sees this server at, or nothing
+  local u ip
   for u in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip; do
     ip=$(curl -4 -fsS --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]') || ip=""
-    if valid_ipv4 "$ip"; then break; fi
-    ip=""
+    if valid_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
   done
+  return 1
+}
+
+detect_network() {
+  step "Network"
+  local ip dev
+  ip=$(public_ip) || ip=""
   dev=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 
   ask "Public IPv4 address of this server" "${NODE_PUBLIC_IP:-$ip}"
@@ -447,13 +479,96 @@ resolve_a() { # name -> A records (asks Cloudflare's public DNS, so local caches
 }
 
 dns_ready() {
-  local name all=0 got
+  local name all=0 got first
   for name in "$GATEWAY_DOMAIN" "$LIVEKIT_DOMAIN" "$TURN_DOMAIN"; do
     got=$(resolve_a "$name" | tr '\n' ' ')
+    first=${got%% *}
     if grep -qw "$NODE_PUBLIC_IP" <<<"$got"; then ok "$name → $NODE_PUBLIC_IP"
+    elif [[ -n $first ]] && cloudflare_ip "$first"; then
+      warn "$name → $first, Cloudflare's proxy (orange cloud): switch it to \"DNS only\" (grey cloud), voice cannot pass the proxy"
+      all=1
     else warn "$name → ${got:-nothing yet}"; all=1; fi
   done
   return $all
+}
+
+ip_int() { local IFS=. a b c d; read -r a b c d <<<"$1"; printf '%s' $(((a << 24) | (b << 16) | (c << 8) | d)); }
+
+CLOUDFLARE_RANGES=""
+cloudflare_ip() { # address -> 0 when it is one of Cloudflare's proxy addresses
+  local ip cidr net bits mask
+  valid_ipv4 "$1" || return 1
+  if [[ -z $CLOUDFLARE_RANGES ]]; then
+    CLOUDFLARE_RANGES=$(curl -fsS --max-time 6 https://www.cloudflare.com/ips-v4 2>/dev/null || echo none)
+  fi
+  ip=$(ip_int "$1")
+  for cidr in $CLOUDFLARE_RANGES; do
+    [[ $cidr == */* ]] || continue
+    net=$(ip_int "${cidr%/*}"); bits=${cidr#*/}
+    mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    if (((ip & mask) == (net & mask))); then return 0; fi
+  done
+  return 1
+}
+
+# uses_cloudflare name -> 0 when the name's zone is served by Cloudflare's name servers
+uses_cloudflare() {
+  local d=$1 ns
+  while [[ $d == *.* ]]; do
+    ns=$(curl -fsS --max-time 6 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$d&type=NS" 2>/dev/null |
+      grep -o '"data":"[^"]*"' || true)
+    if [[ -n $ns ]]; then [[ $ns == *.ns.cloudflare.com* ]]; return; fi
+    d=${d#*.}
+  done
+  return 1
+}
+
+cf_api() { # method path [body]
+  local args=(-fsS --max-time 20 -X "$1" -H "Authorization: Bearer $CLOUDFLARE_TOKEN" -H 'Content-Type: application/json')
+  if [[ -n ${3:-} ]]; then args+=(--data "$3"); fi
+  curl "${args[@]}" "https://api.cloudflare.com/client/v4$2"
+}
+
+# cloudflare_set_records: the three A records at $NODE_PUBLIC_IP, "DNS only" (created, or updated when they exist)
+cloudflare_set_records() {
+  local zone="" cand=$GATEWAY_DOMAIN r rid n body
+  while [[ $cand == *.* ]]; do
+    r=$(cf_api GET "/zones?name=$cand") || return 1
+    zone=$(json_eval 'd["result"][0]["id"] if d.get("result") else ""' <<<"$r")
+    if [[ -n $zone ]]; then break; fi
+    cand=${cand#*.}
+  done
+  [[ -n $zone ]] || { warn "That token sees no Cloudflare zone for $GATEWAY_DOMAIN."; return 1; }
+  for n in "$GATEWAY_DOMAIN" "$LIVEKIT_DOMAIN" "$TURN_DOMAIN"; do
+    body="{\"type\":\"A\",\"name\":\"$n\",\"content\":\"$NODE_PUBLIC_IP\",\"ttl\":120,\"proxied\":false}"
+    r=$(cf_api GET "/zones/$zone/dns_records?type=A&name=$n") || return 1
+    rid=$(json_eval 'd["result"][0]["id"] if d.get("result") else ""' <<<"$r")
+    if [[ -n $rid ]]; then r=$(cf_api PUT "/zones/$zone/dns_records/$rid" "$body") || return 1
+    else r=$(cf_api POST "/zones/$zone/dns_records" "$body") || return 1; fi
+    [[ $(json_eval 'd["success"]' <<<"$r") == True ]] || return 1
+    r=$(cf_api GET "/zones/$zone/dns_records?type=AAAA&name=$n") || true
+    if [[ -n $(json_eval 'd["result"][0]["id"] if d.get("result") else ""' <<<"$r") ]]; then
+      warn "$n also has an AAAA (IPv6) record: remove it in Cloudflare unless it points at this server"
+    fi
+  done
+  ok "Cloudflare: $GATEWAY_DOMAIN, $LIVEKIT_DOMAIN and $TURN_DOMAIN → $NODE_PUBLIC_IP (DNS only)"
+}
+
+# Offered for an own domain whose DNS is at Cloudflare: 0 when the records were made.
+cloudflare_offer() {
+  CLOUDFLARE_TOKEN=${CLOUDFLARE_API_TOKEN:-}
+  if [[ -z $CLOUDFLARE_TOKEN ]] && ! uses_cloudflare "$GATEWAY_DOMAIN"; then return 1; fi
+  command -v python3 >/dev/null || return 1
+  say ""
+  say "  This domain's DNS is at Cloudflare: I can create the three records for you."
+  say "  Make an API token at dash.cloudflare.com → My Profile → API Tokens → \"Edit zone DNS\" for this zone."
+  ask_opt "Cloudflare API token (Enter to create the records yourself)" "$CLOUDFLARE_TOKEN" 1
+  CLOUDFLARE_TOKEN=$REPLY
+  [[ -n $CLOUDFLARE_TOKEN ]] || return 1
+  if cloudflare_set_records; then return 0; fi
+  warn "Cloudflare refused (check the token's zone and permission); create the records yourself."
+  CLOUDFLARE_TOKEN=""
+  return 1
 }
 
 wait_dns() {
@@ -489,7 +604,7 @@ choose_domains() {
     "A free DuckDNS name (you need a duckdns.org account)" \
     "Another dynamic-DNS name that answers for its subdomains (*.name)"
 
-  local base="" kind=$REPLY sub token answer n
+  local base="" kind=$REPLY sub="" token="" answer n
   case $kind in
     1)
       ask "Your domain (e.g. example.com; the names become gateway.example.com, …)" "${BASE_DOMAIN:-}"
@@ -524,7 +639,9 @@ choose_domains() {
   [[ $GATEWAY_DOMAIN != "$LIVEKIT_DOMAIN" && $GATEWAY_DOMAIN != "$TURN_DOMAIN" && $LIVEKIT_DOMAIN != "$TURN_DOMAIN" ]] ||
     die "The three names must be different."
 
-  if [[ $kind == 1 ]]; then
+  DOMAIN_KIND=$kind
+  if [[ $kind == 3 ]]; then DUCKDNS_SUB=$sub; DUCKDNS_TOK=$token; fi
+  if [[ $kind == 1 ]] && ! cloudflare_offer; then
     say ""
     say "  Create these DNS records at your domain provider (type A, value $NODE_PUBLIC_IP):"
     say "    $GATEWAY_DOMAIN"
@@ -568,6 +685,9 @@ check_ports() {
 }
 
 FIREWALL_RULES=("80/tcp" "443/tcp" "7881/tcp" "3478/udp" "50000:51000/udp" "30000:40000/udp")
+# The same ports as protocol:port for the provider APIs and iptables.
+OPEN_PORTS=(tcp:80 tcp:443 tcp:7881 udp:3478 udp:50000-51000 udp:30000-40000)
+PROVIDER=""
 
 firewall() {
   step "Firewall"
@@ -581,19 +701,152 @@ firewall() {
       warn "Open them yourself, or calls will not connect."
     fi
   else
-    ok "No active ufw on this server"
+    fix_iptables
   fi
-  say "  ${B}If your hosting provider has its own firewall (security group), open there too:${R}"
-  say "    TCP 80, 443, 7881    UDP 3478, 50000-51000, 30000-40000"
+  detect_provider
+  provider_firewall
+}
+
+# Some images (Oracle Cloud's Ubuntu among them) ship iptables rules that reject everything but SSH.
+fix_iptables() {
+  command -v iptables >/dev/null || { ok "No local firewall on this server"; return 0; }
+  local rules p proto port
+  rules=$(iptables -S INPUT 2>/dev/null) || { ok "No local firewall on this server"; return 0; }
+  if ! grep -qE -- '-P INPUT DROP|-j (REJECT|DROP)' <<<"$rules"; then ok "No local firewall rules block Distortion"; return 0; fi
+  warn "This server's own iptables rules block incoming traffic (Oracle Cloud images ship like this)."
+  if ! confirm "Allow Distortion's ports in iptables?" y; then warn "Open them yourself, or calls will not connect."; return 0; fi
+  for p in "${OPEN_PORTS[@]}"; do
+    proto=${p%%:*}; port=${p#*:}; port=${port/-/:}
+    iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
+  done
+  if command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true
+  elif [[ -d /etc/iptables ]]; then iptables-save >/etc/iptables/rules.v4; fi
+  ok "iptables rules added (and saved for the next boot)"
+}
+
+# The hosting provider, from the machine's DMI data (no network), else the metadata of the two whose API we use.
+detect_provider() {
+  local v="" f
+  for f in sys_vendor product_name bios_vendor chassis_asset_tag board_vendor; do
+    v+=" $(cat "/sys/class/dmi/id/$f" 2>/dev/null || true)"
+  done
+  case ${v,,} in
+    *amazon*) PROVIDER=aws ;;
+    *google*) PROVIDER=gcp ;;
+    *oraclecloud*) PROVIDER=oracle ;;
+    *7783-7084-3265-9085-8269-3286-77*) PROVIDER=azure ;;
+    *hetzner*) PROVIDER=hetzner ;;
+    *digitalocean*) PROVIDER=digitalocean ;;
+    *vultr*) PROVIDER=vultr ;;
+    *linode*|*akamai*) PROVIDER=linode ;;
+    *ovh*) PROVIDER=ovh ;;
+    *scaleway*) PROVIDER=scaleway ;;
+  esac
+  if [[ -z $PROVIDER ]]; then
+    if curl -fs --max-time 1 http://169.254.169.254/hetzner/v1/metadata/instance-id >/dev/null 2>&1; then PROVIDER=hetzner
+    elif curl -fs --max-time 1 http://169.254.169.254/metadata/v1/id >/dev/null 2>&1; then PROVIDER=digitalocean; fi
+  fi
+}
+
+provider_firewall() {
+  local ports="TCP 80, 443, 7881 and UDP 3478, 50000-51000, 30000-40000, from anywhere (0.0.0.0/0)"
+  case $PROVIDER in
+    hetzner)
+      say "  This is a Hetzner Cloud server."
+      if command -v python3 >/dev/null; then
+        ask_opt "Hetzner Cloud API token (Security → API tokens, Read & Write) to open the ports for you; Enter to skip" "${HCLOUD_TOKEN:-}" 1
+        if [[ -n $REPLY ]]; then
+          if hetzner_firewall "$REPLY"; then return; fi
+          warn "That did not work; do it in the console instead."
+        fi
+      fi
+      say "  Hetzner console → Firewalls: only if a firewall is applied to this server, add inbound rules for $ports." ;;
+    digitalocean)
+      say "  This is a DigitalOcean droplet."
+      if command -v python3 >/dev/null; then
+        ask_opt "DigitalOcean API token (API → Tokens, write scope) to open the ports for you; Enter to skip" "${DIGITALOCEAN_TOKEN:-}" 1
+        if [[ -n $REPLY ]]; then
+          if do_firewall "$REPLY"; then return; fi
+          warn "That did not work; do it in the console instead."
+        fi
+      fi
+      say "  DigitalOcean → Networking → Firewalls: only if this droplet is in one, add inbound rules for $ports." ;;
+    aws) say "  ${B}This is an AWS EC2 server.${R} EC2 console → Instances → this instance → Security → its security group →"
+         say "  Edit inbound rules → add $ports." ;;
+    gcp) say "  ${B}This is a Google Cloud VM.${R} VPC network → Firewall → Create firewall rule: Ingress, all instances"
+         say "  (or this VM's network tag), source 0.0.0.0/0, tcp:80,443,7881 and udp:3478,50000-51000,30000-40000." ;;
+    azure) say "  ${B}This is an Azure VM.${R} The VM → Networking → Network settings → Create port rule → Inbound:"
+           say "  add $ports." ;;
+    oracle) say "  ${B}This is an Oracle Cloud server.${R} Networking → Virtual cloud networks → this VCN → Security Lists"
+            say "  (or the instance's Network Security Group) → Add Ingress Rules: $ports." ;;
+    vultr) say "  ${B}This is a Vultr server.${R} Only if a Firewall Group is linked to it: Network → Firewall → add $ports." ;;
+    linode) say "  ${B}This is a Linode/Akamai server.${R} Only if a Cloud Firewall is attached: Linodes → this Linode →"
+            say "  Network → Firewalls → add $ports." ;;
+    ovh|scaleway) say "  ${B}Hosting: ${PROVIDER^^}.${R} If its network firewall or security group is on, add $ports." ;;
+    *) say "  ${B}If your hosting provider has its own firewall (security group), open there too:${R}"
+       say "    $ports" ;;
+  esac
+}
+
+# Hetzner Cloud firewalls add up: a server with none applied takes everything; with one, a firewall of our own adds
+# Distortion's ports without touching the owner's rules.
+hetzner_firewall() {
+  local token=$1 id resp rules="" p body
+  id=$(curl -fs --max-time 3 http://169.254.169.254/hetzner/v1/metadata/instance-id) || return 1
+  [[ $id =~ ^[0-9]+$ ]] || return 1
+  resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $token" "https://api.hetzner.cloud/v1/servers/$id") || return 1
+  if [[ $(json_eval 'len(d["server"]["public_net"]["firewalls"])' <<<"$resp") == 0 ]]; then
+    ok "No Hetzner Cloud firewall is applied to this server: nothing to open there"; return 0
+  fi
+  resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $token" "https://api.hetzner.cloud/v1/firewalls?name=distortion-$id") || return 1
+  if [[ $(json_eval 'len(d["firewalls"])' <<<"$resp") != 0 ]]; then ok "The Hetzner firewall distortion-$id is already there"; return 0; fi
+  for p in "${OPEN_PORTS[@]}"; do
+    rules+="${rules:+,}{\"direction\":\"in\",\"protocol\":\"${p%%:*}\",\"port\":\"${p#*:}\",\"source_ips\":[\"0.0.0.0/0\",\"::/0\"],\"description\":\"Distortion\"}"
+  done
+  body="{\"name\":\"distortion-$id\",\"rules\":[$rules],\"apply_to\":[{\"type\":\"server\",\"server\":{\"id\":$id}}]}"
+  curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+    -d "$body" https://api.hetzner.cloud/v1/firewalls >/dev/null || return 1
+  ok "Hetzner firewall distortion-$id created and applied to this server"
+}
+
+# A droplet in no DigitalOcean firewall takes everything; one that is gets Distortion's ports added to that firewall.
+do_firewall() {
+  local token=$1 id resp fid rules="" p
+  id=$(curl -fs --max-time 3 http://169.254.169.254/metadata/v1/id) || return 1
+  [[ $id =~ ^[0-9]+$ ]] || return 1
+  resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $token" "https://api.digitalocean.com/v2/firewalls?per_page=200") || return 1
+  fid=$(json_eval "next((f['id'] for f in d['firewalls'] if $id in f.get('droplet_ids', [])), '')" <<<"$resp")
+  if [[ -z $fid ]]; then
+    ok "No DigitalOcean firewall lists this droplet: nothing to open there (one applied by tag is not checked)"; return 0
+  fi
+  for p in "${OPEN_PORTS[@]}"; do
+    rules+="${rules:+,}{\"protocol\":\"${p%%:*}\",\"ports\":\"${p#*:}\",\"sources\":{\"addresses\":[\"0.0.0.0/0\",\"::/0\"]}}"
+  done
+  curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+    -d "{\"inbound_rules\":[$rules]}" "https://api.digitalocean.com/v2/firewalls/$fid/rules" >/dev/null || return 1
+  ok "Distortion's ports added to DigitalOcean firewall $fid"
 }
 
 valid_tz() { [[ $1 == UTC || ( $1 =~ ^[A-Za-z0-9_+/-]+$ && -e /usr/share/zoneinfo/$1 ) ]]; }
 
 settings() {
   step "Settings"
-  ask "Your email (for certificate notices and the web-push contact)" "$ACME_EMAIL"
-  valid_email "$REPLY" || die "'$REPLY' is not an email address."
+  ask_opt "Your email for certificate notices (optional, Enter to skip)" "$ACME_EMAIL"
+  if [[ -n $REPLY ]]; then valid_email "$REPLY" || die "'$REPLY' is not an email address."; fi
   ACME_EMAIL=$REPLY
+
+  # A server behind NAT (the first step's check) or on a DuckDNS name usually has an address that changes.
+  if [[ $BEHIND_NAT == 1 || $DOMAIN_KIND == 3 ]]; then
+    say "  This server's public address may change (home connection or dynamic DNS)."
+    if confirm "Check it every 10 minutes and follow a change (DNS name and voice settings)?" y; then
+      DISTORTION_IP_WATCH=on
+      DISTORTION_DUCKDNS_NAME=$DUCKDNS_SUB; DISTORTION_DUCKDNS_TOKEN=$DUCKDNS_TOK
+      DISTORTION_CLOUDFLARE_TOKEN=$CLOUDFLARE_TOKEN
+      if [[ $DOMAIN_KIND == 1 && -z $CLOUDFLARE_TOKEN ]]; then
+        warn "Your DNS records are not managed here: after a change, point them at the new address yourself."
+      fi
+    fi
+  fi
 
   local tz
   tz=$(timedatectl show -p Timezone --value 2>/dev/null || true)
@@ -637,6 +890,11 @@ write_env() {
     echo "NODE_PUBLIC_IP=$NODE_PUBLIC_IP"
     echo "RTC_INTERFACE=$RTC_INTERFACE"
     echo "RTC_BEHIND_NAT=$BEHIND_NAT"
+    echo "DISTORTION_IP_WATCH=$DISTORTION_IP_WATCH"
+    # Kept only for following an address change (distortion ipwatch); this file is readable by root alone.
+    echo "DISTORTION_DUCKDNS_NAME=$DISTORTION_DUCKDNS_NAME"
+    echo "DISTORTION_DUCKDNS_TOKEN=$DISTORTION_DUCKDNS_TOKEN"
+    echo "DISTORTION_CLOUDFLARE_TOKEN=$DISTORTION_CLOUDFLARE_TOKEN"
   } >"$DS_DIR/.env.new"
   chmod 600 "$DS_DIR/.env.new"
   mv "$DS_DIR/.env.new" "$DS_DIR/.env"
@@ -738,6 +996,14 @@ EOF
 }
 
 render_caddy() {
+  local acme=""
+  if [[ -n $ACME_EMAIL ]]; then
+    acme="    automation:
+      policies:
+        - issuers:
+            - module: acme
+              email: \"$ACME_EMAIL\""
+  fi
   cat >"$DS_DIR/config/caddy.yaml.new" <<EOF
 # Written by distortion; your changes are replaced. One :443 listener serves the gateway, LiveKit and TURN/TLS,
 # chosen by TLS server name; :80 redirects to HTTPS and answers Let's Encrypt's HTTP challenges.
@@ -755,11 +1021,7 @@ apps:
         - "$GATEWAY_DOMAIN"
         - "$LIVEKIT_DOMAIN"
         - "$TURN_DOMAIN"
-    automation:
-      policies:
-        - issuers:
-            - module: acme
-              email: "$ACME_EMAIL"
+$acme
   http:
     servers:
       redirect:
@@ -866,7 +1128,7 @@ services:
       Auth__SessionDays: "90"
       Auth__SessionIdleDays: "30"
       Auth__PasswordCheckDays: "14"
-      Auth__VapidSubject: mailto:$ACME_EMAIL
+      Auth__VapidSubject: mailto:${ACME_EMAIL:-admin@$GATEWAY_DOMAIN}
       Diagnostics__LogDirectory: data/logs
       Diagnostics__MaxFileBytes: "20971520"
       Diagnostics__RetainedFiles: "10"
@@ -1074,9 +1336,101 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+  if [[ $DISTORTION_IP_WATCH == on ]]; then
+    cat >/etc/systemd/system/distortion-ipwatch.service <<EOF
+[Unit]
+Description=Distortion: follow a change of this server's public address
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$DS_BIN ipwatch
+TimeoutStartSec=5min
+EOF
+    cat >/etc/systemd/system/distortion-ipwatch.timer <<EOF
+[Unit]
+Description=Distortion: check this server's public address
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+EOF
+  else
+    systemctl disable --now distortion-ipwatch.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer
+  fi
   systemctl daemon-reload
   systemctl enable --now distortion-nightly.timer >/dev/null 2>&1
   ok "Nightly at $DISTORTION_UPDATE_TIME $DISTORTION_UPDATE_TIMEZONE (systemd timer distortion-nightly)"
+  if [[ $DISTORTION_IP_WATCH == on ]]; then
+    systemctl enable --now distortion-ipwatch.timer >/dev/null 2>&1
+    ok "Public address checked every 10 minutes (systemd timer distortion-ipwatch)"
+  fi
+}
+
+# ================================================================ commands: ipwatch, export-keys
+
+# What LiveKit was last started with (it reads node_ip at start only).
+livekit_ip_file() { printf '%s' "$DS_DIR/state/livekit-ip"; }
+mark_livekit_ip() { printf '%s\n' "$NODE_PUBLIC_IP" >"$(livekit_ip_file)"; }
+
+cmd_ipwatch() {
+  require_installed
+  lock_or_die
+  local now running answer
+  now=$(public_ip) || return 0
+  if [[ $now != "$NODE_PUBLIC_IP" ]]; then
+    history_log "public address changed: $NODE_PUBLIC_IP -> $now"
+    if [[ -n $DISTORTION_DUCKDNS_NAME && -n $DISTORTION_DUCKDNS_TOKEN ]]; then
+      answer=$(curl -fsS --max-time 10 "https://www.duckdns.org/update?domains=$DISTORTION_DUCKDNS_NAME&token=$DISTORTION_DUCKDNS_TOKEN&ip=$now" || true)
+      if [[ $answer == OK ]]; then history_log "DuckDNS $DISTORTION_DUCKDNS_NAME.duckdns.org -> $now"
+      else history_log "DuckDNS update failed (${answer:-no answer})"; fi
+    fi
+    set_env_key NODE_PUBLIC_IP "$now"
+    if [[ -n $DISTORTION_CLOUDFLARE_TOKEN ]] && command -v python3 >/dev/null; then
+      CLOUDFLARE_TOKEN=$DISTORTION_CLOUDFLARE_TOKEN
+      if cloudflare_set_records 2>/dev/null; then history_log "Cloudflare records -> $now"
+      else history_log "Cloudflare update failed"; fi
+    fi
+    render_livekit
+  fi
+  running=$(cat "$(livekit_ip_file)" 2>/dev/null || true)
+  [[ $running != "$NODE_PUBLIC_IP" ]] || return 0
+  # LiveKit announces its address to every caller: restart it on the new one, but never during a call.
+  if livekit_busy; then history_log "LiveKit moves to $NODE_PUBLIC_IP after the current call"; return 0; fi
+  docker restart distortion-livekit >/dev/null
+  mark_livekit_ip
+  history_log "LiveKit restarted on $NODE_PUBLIC_IP"
+}
+
+cmd_export_keys() {
+  require_installed
+  command -v openssl >/dev/null || die "openssl is needed: apt-get install -y openssl"
+  step "Export the server's keys"
+  say "  This makes one password-protected file with $DS_DIR/secrets/ (database key, sign-in keys, the server's"
+  say "  identity) and your settings. Keep it away from this server: with it, a new server can take over"
+  say "  this one's data and identity; without it, a lost server cannot be rebuilt."
+  ask_secret "Password for the file (12 characters or more)" ""
+  local pass=$REPLY out
+  ((${#pass} >= 12)) || die "Use 12 characters or more."
+  ask_secret "The same password again" ""
+  [[ $REPLY == "$pass" ]] || die "The passwords differ."
+  out="/root/distortion-keys-$GATEWAY_DOMAIN-$(date -u +%Y%m%d).tar.enc"
+  umask 077
+  tar -C "$DS_DIR" -cf - secrets .env keyholder.env |
+    openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass fd:4 -out "$out" 4<<<"$pass"
+  chmod 600 "$out"
+  ok "$out"
+  say ""
+  say "  Copy it to your computer, then delete it here:"
+  say "    scp root@$NODE_PUBLIC_IP:$out ."
+  say "    sudo rm $out"
+  say "  To restore on a new server (before installing there):"
+  say "    sudo mkdir -p $DS_DIR && openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in FILE | sudo tar -x -C $DS_DIR"
 }
 
 # ================================================================ commands: update, nightly, rollback, backup
@@ -1288,6 +1642,8 @@ cmd_apply() {
   render_all
   prepare_dirs
   dc up -d --remove-orphans
+  docker restart distortion-livekit >/dev/null 2>&1 || true
+  mark_livekit_ip
   install_timer
   if wait_healthy 300; then ok "All services healthy"; else warn "Not ready: $(unhealthy_list)"; fi
 }
@@ -1361,8 +1717,9 @@ cmd_uninstall() {
   load_env || true
   step "Uninstall Distortion"
   confirm "Stop and remove the Distortion containers, the nightly timer and the distortion command?" n || exit 0
-  systemctl disable --now distortion-nightly.timer >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/distortion-nightly.service /etc/systemd/system/distortion-nightly.timer
+  systemctl disable --now distortion-nightly.timer distortion-ipwatch.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/distortion-nightly.service /etc/systemd/system/distortion-nightly.timer \
+    /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer
   systemctl daemon-reload >/dev/null 2>&1 || true
   if [[ -f $DS_DIR/compose.yml && -f $DS_DIR/state/images.env ]]; then
     DISTORTION_KEYHOLDER=on DISTORTION_TLS=caddy dc down --remove-orphans >/dev/null 2>&1 || true
@@ -1420,9 +1777,10 @@ show_claim() {
 
 closing() {
   step "Done"
-  say "  ${B}Back up $DS_DIR/secrets/ somewhere safe, away from this server.${R}"
-  say "  It holds the database key, the sign-in keys and the server's identity. The nightly copies in"
-  say "  $DS_DIR/snapshots/ never include it, and without it nothing can be recovered."
+  say "  ${B}Back up the server's keys now:  sudo distortion export-keys${R}"
+  say "  It makes one password-protected file of $DS_DIR/secrets/ (database key, sign-in keys, the server's"
+  say "  identity) to copy to your computer. The nightly data copies never include them, and without them"
+  say "  nothing can be recovered."
   say ""
   if [[ $DISTORTION_TLS == external ]]; then
     say "  ${B}Your proxy must route, on port 443 by server name (SNI):${R}"
@@ -1503,6 +1861,7 @@ cmd_install() {
   render_all
   step "Starting"
   dc up -d --remove-orphans
+  mark_livekit_ip
   if wait_healthy 300; then ok "All services healthy"
   else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
   history_log "installed"
@@ -1526,6 +1885,8 @@ After installing (as root):
   distortion rollback            back to the version before the last update, with its data
   distortion backup [--now]      copy the data now (a few seconds of downtime)
   distortion keyholder           set up the chat key holder account
+  distortion export-keys         a password-protected copy of the server's keys, to keep elsewhere
+  distortion ipwatch             follow a change of the public address (run by a timer when turned on)
   distortion autoupdate on|off|time HH:MM [Zone]
   distortion apply               rewrite the configuration from $DS_DIR/.env and restart what changed
   distortion self-update         get the newest version of this script
@@ -1542,7 +1903,7 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --now) NOW=1 ;;
       -h|--help|help) usage; return ;;
-      install|status|check|update|nightly|rollback|backup|keyholder|autoupdate|apply|self-update|uninstall)
+      install|status|check|update|nightly|rollback|backup|keyholder|autoupdate|apply|self-update|uninstall|ipwatch|export-keys)
         if [[ ${#rest[@]} == 0 && $cmd == install && $arg != install ]]; then cmd=$arg; else rest+=("$arg"); fi ;;
       *) if [[ $cmd == autoupdate ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
     esac
@@ -1550,7 +1911,7 @@ main() {
   trap 'on_error $LINENO' ERR
   open_tty
   case $cmd in
-    install|rollback|keyholder|uninstall|self-update)
+    install|rollback|keyholder|uninstall|self-update|export-keys)
       if [[ $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
         die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
       fi ;;
@@ -1569,6 +1930,8 @@ main() {
     apply) cmd_apply ;;
     self-update) cmd_self_update ;;
     uninstall) cmd_uninstall ;;
+    ipwatch) cmd_ipwatch ;;
+    export-keys) cmd_export_keys ;;
   esac
 }
 

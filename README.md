@@ -37,7 +37,7 @@ sudo bash install.sh
 - Ubuntu 22.04 or 24.04, or Debian 12 or 13, on x86_64 (amd64).
 - At least 2 GB of memory and 10 GB of free disk.
 - Three domain names pointing at the server, or one of the free options below.
-- An email address, for certificate notices.
+- Optionally, an email address for certificate notices.
 
 ## Domain names
 
@@ -51,14 +51,20 @@ Distortion uses three names, for example:
 
 The script offers four ways to get them:
 
-- **Your own domain** (recommended): create three `A` records pointing at the server's IP. If you use Cloudflare, turn its proxy off (grey cloud), because voice can't pass through it.
+- **Your own domain** (recommended): create three `A` records pointing at the server's IP.
+  - **DNS at Cloudflare:** the script notices and offers to create the records itself. Paste an API token made with the "Edit zone DNS" template.
+  - **Cloudflare's proxy:** it has to be off ("DNS only", grey cloud), because voice can't pass through it. The script tells you when a name still goes through the proxy.
 - **sslip.io**: free names made from your IP, with nothing to set up. Good for trying Distortion out. Because the names are shared, certificates can hit Let's Encrypt's weekly limits.
 - **DuckDNS**: a free `yourname.duckdns.org`. You need a duckdns.org account and its token. The script sets the IP for you and uses `gateway.yourname.duckdns.org` and so on.
 - **Another dynamic-DNS name**: any service whose subdomains (`*.yourname`) also point at your server.
 
 ## Ports
 
-Open these in your hosting provider's firewall. If `ufw` is active on the server, the script opens them there for you.
+The script opens these on the server itself, in `ufw`, or in `iptables` on images that block everything (Oracle Cloud's Ubuntu does).
+
+Your hosting provider's own firewall is outside the server, so the script handles it by provider:
+- **Hetzner Cloud and DigitalOcean:** paste an API token and it adds the rules for you, only where a cloud firewall applies to the server.
+- **AWS, Google Cloud, Azure, Oracle Cloud, Vultr, Linode, OVH and Scaleway:** it recognises the provider and prints the exact console steps.
 
 | Port | Protocol | Used for |
 |---|---|---|
@@ -72,7 +78,7 @@ Open these in your hosting provider's firewall. If `ufw` is active on the server
 
 1. **Become the owner.** The installer prints a one-time owner invite, `https://gateway.…/invite#t=…`. Open it on your computer: it opens the Distortion app and creates your account as the owner. You can also add the server in the app and paste the code part as the invite code. Until the invite is used, nobody else can register. If you lose it, `sudo distortion status` shows it again. A restart before you use it makes a new one.
 2. **Set up the chat key holder.** Create a second account in the app for it, not your own (for example with the login `keys`). Then run `sudo distortion keyholder` and enter that login and password. The key holder stays online and keeps the public text channels readable on new devices.
-3. **Back up the keys.** Copy `/opt/distortion/secrets/` somewhere safe, away from the server. It holds the database key, the sign-in keys and the server's identity. Without it nothing can be recovered. The nightly data copies deliberately leave these keys out.
+3. **Back up the keys.** Run `sudo distortion export-keys`. It makes one password-protected file of `/opt/distortion/secrets/` (the database key, the sign-in keys and the server's identity) plus your settings, and shows the `scp` command to copy it to your computer. Without these keys nothing can be recovered, and the nightly data copies deliberately leave them out.
 4. **Optional: list your server publicly.** In the app, open Server settings → Discovery.
 
 ## Updates and backups
@@ -86,6 +92,15 @@ Each night at the time you chose, the server:
 5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
 
 The server runs every image pinned by its digest, so nothing changes between updates. You can see the pins with `distortion status`.
+
+## Home servers and changing addresses
+
+If the first check finds the server behind NAT (a home router), or you pick a DuckDNS name, the script offers to watch the public address every 10 minutes. When the address changes, it:
+- updates DuckDNS, or your Cloudflare records if you gave a token;
+- rewrites LiveKit's address;
+- restarts LiveKit once no call is live.
+
+The tokens it needs stay in `/opt/distortion/.env`, readable by root only.
 
 ## Tuned for calls
 
@@ -109,6 +124,8 @@ After installing, run these as root (`sudo`):
 | `distortion rollback` | Go back to the version before the last update, with its data |
 | `distortion backup` | Copy the data now (a few seconds of downtime) |
 | `distortion keyholder` | Set up the chat key holder account |
+| `distortion export-keys` | A password-protected copy of the server's keys, to keep on another computer |
+| `distortion ipwatch` | Follow a change of the public address. A timer runs it when address watching is on |
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
 | `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
 | `distortion self-update` | Get the newest version of this script, then run `distortion apply` |
@@ -144,7 +161,9 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `BASE_DOMAIN` | Base name for `own` and `other` |
 | `DUCKDNS_NAME`, `DUCKDNS_TOKEN` | For `duckdns` |
 | `GATEWAY_DOMAIN`, `LIVEKIT_DOMAIN`, `TURN_DOMAIN` | Set the three names exactly |
-| `ACME_EMAIL` | Your email |
+| `ACME_EMAIL` | Your email (optional) |
+| `CLOUDFLARE_API_TOKEN` | Create the DNS records at Cloudflare |
+| `HCLOUD_TOKEN`, `DIGITALOCEAN_TOKEN` | Open the ports in the Hetzner Cloud or DigitalOcean firewall |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |
