@@ -1,10 +1,10 @@
 # Distortion self-host
 
-Run your own Distortion server (voice, video and end-to-end encrypted chat) on one Linux machine with a single command.
+Run your own Distortion server (voice, video and end-to-end encrypted chat) on one Linux machine with a single command. It keeps itself updated.
 
-> **Status: preview.** No self-host release has been published yet. Until one is, the installer
-> asks its questions, saves your answers, and then stops with "No Distortion release is published
-> yet". Run it again after the first release; it reuses your answers.
+> **Status: preview.** The Distortion images are not on Docker Hub yet. Until they are, the installer
+> asks its questions, saves your answers, and then stops with "… is not published on Docker Hub yet".
+> Run it again once they are published; it reuses your answers.
 
 ## Install
 
@@ -15,14 +15,12 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 ```
 
 The script guides you step by step:
-
-1. checks the server
-2. installs Docker if it is missing
-3. finds your public IP address
-4. helps you pick domain names and waits until they work
-5. opens the firewall
-6. writes the configuration
-7. installs Distortion, then shows the code that makes you the server's owner
+1. Checks the server, and installs Docker if it's missing.
+2. Finds your public IP address and helps you pick domain names. It waits until the names work.
+3. Opens the firewall and tunes the server for calls.
+4. Writes the configuration, downloads Distortion and starts it.
+5. Installs the `distortion` command and a nightly timer for backups and updates.
+6. Shows you how to become the server's owner.
 
 Prefer to read the script before running it?
 
@@ -37,7 +35,7 @@ sudo bash install.sh
 - A server with its own public IPv4 address: a VPS, a dedicated server, or a home machine with port forwarding.
 - Ubuntu 22.04 or 24.04, or Debian 12 or 13, on x86_64 (amd64).
 - At least 2 GB of memory and 10 GB of free disk.
-- Three domain names pointing at the server. If you don't have a domain, the script can use a free name instead (see below).
+- Three domain names pointing at the server, or one of the free options below.
 - An email address, for certificate notices.
 
 ## Domain names
@@ -71,21 +69,49 @@ Open these in your hosting provider's firewall. If `ufw` is active on the server
 
 ## After installing
 
-1. **Become the owner.** Install the Distortion app, add your server (`https://gateway.…`) and create your account. Enter the one-time owner code the installer showed you. Until that code is used, nobody else can take over the server.
-2. **Back up the keys.** Copy `/opt/distortion/secrets/` somewhere safe, away from the server. It holds the database key, the sign-in keys and the server's identity. Without it, nothing on the server can be recovered. The daily backups in `/opt/distortion/backups/` deliberately leave these keys out.
-3. **Optional: list your server publicly.** In the app, open Server settings → Discovery.
+1. **Become the owner.** Install the Distortion app, add your server (`https://gateway.…`) and create your account. If the installer showed an owner code, enter it when asked. If it didn't, the first account created becomes the owner, so create yours straight away.
+2. **Set up the chat key holder.** Create a second account in the app for it, not your own (for example with the login `keys`). Then run `sudo distortion keyholder` and enter that login and password. The key holder stays online and keeps the public text channels readable on new devices.
+3. **Back up the keys.** Copy `/opt/distortion/secrets/` somewhere safe, away from the server. It holds the database key, the sign-in keys and the server's identity. Without it nothing can be recovered. The nightly data copies deliberately leave these keys out.
+4. **Optional: list your server publicly.** In the app, open Server settings → Discovery.
 
-Updates install automatically each night at the time you chose. People online get a 5-minute notice first. You can change this in the app's server settings.
+## Updates and backups
+
+Each night at the time you chose, the server:
+
+1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night.
+2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
+3. **Checks Docker Hub** for each part of Distortion: gateway, chat relay, p2p, LiveKit, Caddy and key holder. Each one follows its `:main` tag.
+4. **If a part has a new image:** it downloads it first, copies the data again, restarts, and checks every service.
+5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
+
+The server runs every image pinned by its digest, so nothing changes between updates. You can see the pins with `distortion status`.
+
+## Tuned for calls
+
+The installer applies the fixes measured on small production servers:
+
+- **Bigger UDP buffers.** `net.core.rmem_default` is raised to 4 MB, in `/etc/sysctl.d/99-zz-distortion-udp.conf`. LiveKit takes the system default buffer size, and 208 KB dropped packets when traffic jumped.
+- **Reserved memory for LiveKit.** It gets 200 MB reserved, so the system doesn't push it out of memory during a call.
+- **CPU priority for LiveKit.** It gets about 5× the CPU weight of the other containers, so media goes first when the server is busy.
+- **Capped logs.** Each container's logs and the system journal (200 MB) have size limits.
+- **No downloads during calls.** Updates only download while no call is live.
 
 ## Commands
 
-```sh
-# What is running
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash -s -- status
+After installing, run these as root (`sudo`):
 
-# Remove Distortion (your data is kept unless you confirm by typing the gateway name)
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash -s -- uninstall
-```
+| Command | What it does |
+|---|---|
+| `distortion status` | What is running, image versions, the next nightly run, recent events |
+| `distortion check` | Whether an update is available |
+| `distortion update` | Update now. If a call is live, it refuses unless you add `--now` |
+| `distortion rollback` | Go back to the version before the last update, with its data |
+| `distortion backup` | Copy the data now (a few seconds of downtime) |
+| `distortion keyholder` | Set up the chat key holder account |
+| `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
+| `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
+| `distortion self-update` | Get the newest version of this script, then run `distortion apply` |
+| `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name |
 
 If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again.
 
@@ -120,15 +146,28 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `ACME_EMAIL` | Your email |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
-| `UPDATE_TIME`, `UPDATE_TZ` | When to check for updates, e.g. `05:00` and `Europe/Berlin` |
+| `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |
 | `NODE_PUBLIC_IP`, `RTC_INTERFACE` | Override the detected IP address and network interface |
+| `DS_IMAGE_BASE`, `DS_TAG` | Where the images come from (default `docker.io/toughspirit` and `main`) |
+
+## Files
+
+| Path | What |
+|---|---|
+| `/opt/distortion/.env` | Your settings (private). After editing, run `distortion apply` |
+| `/opt/distortion/secrets/` | The server's keys. Back them up offline |
+| `/opt/distortion/data/` | Accounts, messages, files |
+| `/opt/distortion/snapshots/` | Nightly and pre-update copies of the data |
+| `/opt/distortion/state/` | Image pins, update history (`history.log`), skipped images |
+| `/opt/distortion/compose.yml`, `config/` | Generated by the script; your changes are replaced |
 
 ## Troubleshooting
 
-- **"No Distortion release is published yet"**: see Status above. Your answers are saved in `/opt/distortion/.env`.
+- **"… is not published on Docker Hub yet"**: see Status above. Your answers are saved in `/opt/distortion/.env`.
 - **Certificates fail**: check that all three names point at the server, that port 80 is open, and that no CDN proxy sits in front of them.
 - **Calls connect but there is no sound**: the UDP ports are closed in your provider's firewall.
 - **The server is behind a home router**: forward every port in the table above to the server, using the same port numbers.
+- **An update went wrong**: run `distortion status` and look at the recent events. `distortion rollback` goes back one version.
 
 ## Licence
 
