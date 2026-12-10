@@ -2,9 +2,10 @@
 
 Run your own Distortion server (voice, video and end-to-end encrypted chat) on one Linux machine with a single command. It keeps itself updated.
 
-> **Status: preview.** The Distortion images are not on Docker Hub yet. Until they are, the installer
-> asks its questions, saves your answers, and then stops with "… is not published on Docker Hub yet".
-> Run it again once they are published; it reuses your answers.
+> **Status: preview.** Only development builds are published so far. To try them, add `DS_TAG=develop`:
+> `curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo DS_TAG=develop bash`.
+> Such a test server follows development builds every night. Without `DS_TAG`, the installer stops with
+> "… is not published on Docker Hub yet" until the first release, and keeps your answers for the next run.
 
 ## Install
 
@@ -80,7 +81,7 @@ Each night at the time you chose, the server:
 
 1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night.
 2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
-3. **Checks Docker Hub** for each part of Distortion: gateway, chat relay, p2p, LiveKit, Caddy and key holder. Each one follows its `:main` tag.
+3. **Checks Docker Hub** for each part of Distortion. The gateway, p2p and key holder follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
 4. **If a part has a new image:** it downloads it first, copies the data again, restarts, and checks every service.
 5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
 
@@ -148,7 +149,7 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |
 | `NODE_PUBLIC_IP`, `RTC_INTERFACE` | Override the detected IP address and network interface |
-| `DS_IMAGE_BASE`, `DS_TAG` | Where the images come from (default `docker.io/toughspirit` and `main`) |
+| `DS_IMAGE_BASE`, `DS_TAG` | Where Distortion's own images come from (default `docker.io/toughspirit` and `main`). `DS_TAG=develop` makes a test server that follows development builds |
 
 ## Files
 

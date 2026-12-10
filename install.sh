@@ -7,8 +7,9 @@
 # After installing, the same script is /usr/local/bin/distortion:
 #   distortion status | update | check | rollback | backup | keyholder | autoupdate | apply | self-update | uninstall
 #
-# How updates work: every component is an image on Docker Hub, followed by its tag (default :main):
-#   docker.io/toughspirit/distortion-{gateway,chat-relay,p2p,livekit,caddy,keyholder}:main
+# How updates work: every component is an image on Docker Hub, followed by its tag:
+#   docker.io/toughspirit/distortion-{gateway,p2p,keyholder}:main   (DS_TAG=develop for test servers)
+#   evoluhq/relay, livekit/livekit-server, livekit/caddyl4 at the fixed versions production runs
 # The server runs each one pinned by digest (/opt/distortion/state/images.env). A systemd timer runs
 # `distortion nightly` at the owner's time: when no call is live it backs up the data (a cold copy, a few
 # seconds of downtime), and when a tag points at a new digest it pulls it, restarts, checks health, and on
@@ -147,7 +148,18 @@ set_env_key() {
 # ================================================================ components
 
 comp_var() { local u=${1^^}; printf '%s' "${u//-/_}"; }
-comp_ref() { local v; v="DISTORTION_IMAGE_$(comp_var "$1")"; printf '%s' "${!v:-$DS_IMAGE_BASE/distortion-$1:$DS_TAG}"; }
+
+# Our own images follow DS_TAG. The relay, LiveKit and Caddy are upstream images at a fixed version (the versions
+# production runs); a fixed tag never moves, so they change only when this script names a newer version.
+comp_default() {
+  case $1 in
+    chat-relay) printf '%s' "docker.io/evoluhq/relay:4.2.14" ;;
+    livekit) printf '%s' "docker.io/livekit/livekit-server:v1.13.5" ;;
+    caddy) printf '%s' "docker.io/livekit/caddyl4:v2.11.3" ;;
+    *) printf '%s' "$DS_IMAGE_BASE/distortion-$1:$DS_TAG" ;;
+  esac
+}
+comp_ref() { local v; v="DISTORTION_IMAGE_$(comp_var "$1")"; printf '%s' "${!v:-$(comp_default "$1")}"; }
 comp_pin() { local v; v="PIN_$(comp_var "$1")"; printf '%s' "${!v:-}"; }
 comp_enabled() {
   case $1 in
@@ -644,7 +656,7 @@ summary() {
   say "  Server    $NODE_PUBLIC_IP on $RTC_INTERFACE$nat"
   say "  HTTPS     $https"
   say "  Updates   $updates"
-  say "  Images    $DS_IMAGE_BASE/distortion-*:$DS_TAG"
+  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p}:$DS_TAG"
   say "  Files     $DS_DIR"
   confirm "Install now?" y || die "Cancelled. Nothing was installed; $DS_DIR/.env is kept for next time."
 }
@@ -1524,7 +1536,7 @@ main() {
         die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
       fi ;;
   esac
-  if [[ $cmd == install ]]; then say "${B}Distortion self-host${R} ${DIM}($SCRIPT_VERSION, $DS_IMAGE_BASE/distortion-*:$DS_TAG → $DS_DIR)${R}"; fi
+  if [[ $cmd == install ]]; then say "${B}Distortion self-host${R} ${DIM}($SCRIPT_VERSION, images :$DS_TAG → $DS_DIR)${R}"; fi
   case $cmd in
     install) cmd_install ;;
     status) cmd_status ;;
