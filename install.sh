@@ -1761,6 +1761,34 @@ cmd_self_update() {
 
 # ================================================================ commands: status, uninstall
 
+# reach_checks: the call ports, tried through this server's own public address. That catches a closed local firewall
+# (ufw, iptables) or a service not listening. A provider's firewall is often skipped on the way back in ("hairpin"),
+# so only a check from another computer can prove the ports are open to the world; the text says so.
+reach_checks() {
+  local ip=${NODE_PUBLIC_IP:-} port answer
+  [[ -n $ip ]] || return 0
+  say "  ${B}Call ports, tried from this server through $ip${R}"
+  for port in 443 7881; do
+    if timeout 4 bash -c "exec 9<>/dev/tcp/$ip/$port" 2>/dev/null; then ok "TCP $port open"
+    else warn "TCP $port did not answer: check this server's firewall and the provider's"; fi
+  done
+  if command -v python3 >/dev/null; then
+    # A STUN binding request: LiveKit's TURN server answers it on UDP 3478.
+    answer=$(timeout 6 python3 - "$ip" <<'PY' 2>/dev/null || true
+import os, socket, struct, sys
+tid = os.urandom(12)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
+s.sendto(struct.pack("!HHI", 1, 0, 0x2112A442) + tid, (sys.argv[1], 3478))
+data, _ = s.recvfrom(2048)
+print("ok" if data[:2] == b"\x01\x01" and data[8:20] == tid else "bad")
+PY
+)
+    if [[ $answer == ok ]]; then ok "UDP 3478 answers STUN (voice can flow over UDP)"
+    else warn "UDP 3478 did not answer STUN: open UDP 3478, 50000-51000 and 30000-40000"; fi
+  fi
+  say "  ${DIM}From inside, a provider's firewall can stay unnoticed. To be sure, test a call from another network.${R}"
+}
+
 public_checks() {
   [[ $DISTORTION_TLS == caddy ]] || return 0
   # These go out to the public address and back; some providers do not allow that from inside.
@@ -1809,6 +1837,7 @@ cmd_status() {
     warn "No owner yet. Owner invite (works once): https://$GATEWAY_DOMAIN/invite#t=$code"
   fi
   public_checks
+  reach_checks
   if [[ -f $DS_DIR/state/history.log ]]; then
     say ""; say "  ${B}Recent events${R}"
     tail -n 6 "$DS_DIR/state/history.log" | sed 's/^/    /' >&2
@@ -1979,6 +2008,7 @@ cmd_install() {
   install_self
   install_timer
   public_checks
+  reach_checks
   show_claim
   closing
 }
