@@ -380,7 +380,11 @@ preflight() {
   step "Checking this server"
   [[ $EUID -eq 0 ]] || die "Run it as root:  curl -fsSL $SCRIPT_URL | sudo bash"
   [[ $(uname -s) == Linux ]] || die "Distortion runs on Linux."
-  [[ $(uname -m) == x86_64 ]] || die "Only x86_64 (amd64) servers are supported for now; this one is $(uname -m)."
+  case $(uname -m) in
+    x86_64) ok "x86_64 (amd64)" ;;
+    aarch64|arm64) ok "arm64 (aarch64)" ;;
+    *) die "Distortion runs on x86_64 (amd64) and arm64 (aarch64) servers; this one is $(uname -m)." ;;
+  esac
 
   local id="" like="" pretty=""
   if [[ -r /etc/os-release ]]; then
@@ -1794,7 +1798,12 @@ first_pins() {
       pin=$(target_pin "$c") ||
         die "$(comp_ref "$c") is not published on Docker Hub yet. Nothing was started; your answers are saved in $DS_DIR/.env and are reused when you run this again."
     fi
-    docker pull -q "$pin" >/dev/null || die "Could not download $pin"
+    if ! docker pull -q "$pin" >/dev/null; then
+      if [[ $(uname -m) != x86_64 ]]; then
+        die "Could not download $pin for arm64: this build may not have an arm64 image yet. Nothing was started; run this again later."
+      fi
+      die "Could not download $pin"
+    fi
     # shellcheck disable=SC2034
     pins[$c]=$pin
     ok "$c"

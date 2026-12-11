@@ -34,7 +34,7 @@ sudo bash install.sh
 ## What you need
 
 - A server with its own public IPv4 address: a VPS, a dedicated server, or a home machine with port forwarding.
-- Ubuntu 22.04 or 24.04, or Debian 12 or 13, on x86_64 (amd64).
+- Ubuntu 22.04 or 24.04, or Debian 12 or 13, on x86_64 (amd64) or arm64 (aarch64): for example Oracle Cloud Ampere, Hetzner CAX, AWS Graviton or a Raspberry Pi 4/5 with a 64-bit OS.
 - At least 2 GB of memory and 10 GB of free disk.
 - Three domain names pointing at the server, or one of the free options below.
 - Optionally, an email address for certificate notices.
