@@ -764,15 +764,20 @@ fix_iptables() {
   local rules p proto port
   rules=$(iptables -S INPUT 2>/dev/null) || { ok "No local firewall on this server"; return 0; }
   if ! grep -qE -- '-P INPUT DROP|-j (REJECT|DROP)' <<<"$rules"; then ok "No local firewall rules block Distortion"; return 0; fi
-  warn "This server's own iptables rules block incoming traffic (Oracle Cloud images ship like this)."
+  warn "This server's own iptables rules drop some incoming traffic (Oracle Cloud images block everything but SSH)."
   if ! confirm "Allow Distortion's ports in iptables?" y; then warn "Open them yourself, or calls will not connect."; return 0; fi
   for p in $(open_ports); do
     proto=${p%%:*}; port=${p#*:}; port=${port/-/:}
     iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
   done
-  if command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true
-  elif [[ -d /etc/iptables ]]; then iptables-save >/etc/iptables/rules.v4; fi
-  ok "iptables rules added (and saved for the next boot)"
+  if command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1; then
+    ok "iptables rules added, and saved for the next boot"
+  elif [[ -d /etc/iptables ]] && iptables-save >/etc/iptables/rules.v4 2>/dev/null; then
+    ok "iptables rules added, and saved for the next boot (/etc/iptables/rules.v4)"
+  else
+    ok "iptables rules added"
+    warn "Nothing on this server keeps iptables rules across a reboot: install iptables-persistent to keep them, or add them again after one."
+  fi
 }
 
 # The hosting provider, from the machine's DMI data (no network), else the metadata of the two whose API we use.
