@@ -225,6 +225,16 @@ remote_digest() {
     tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}' | grep -E '^sha256:[0-9a-f]{64}$'
 }
 
+# pull image: one try of at most 10 minutes, then one more. A stalled download must never hang the install.
+pull() {
+  local try
+  for try in 1 2; do
+    if timeout 600 docker pull -q "$1" >/dev/null 2>&1; then return 0; fi
+    if ((try == 1)); then warn "Downloading $1 stalled or failed; trying once more."; fi
+  done
+  return 1
+}
+
 # target_pin component -> repo@sha256:… the component's tag points at now
 target_pin() {
   local ref digest repo
@@ -232,7 +242,7 @@ target_pin() {
   repo=${ref%:*}
   if digest=$(remote_digest "$ref"); then printf '%s@%s' "$repo" "$digest"; return; fi
   # Not Docker Hub, or the registry API failed: ask Docker, which pulls.
-  docker pull -q "$ref" >/dev/null 2>&1 || return 1
+  pull "$ref" || return 1
   docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null |
     grep -m1 -E "^${repo//./\\.}@sha256:[0-9a-f]{64}$" || return 1
 }
@@ -1600,7 +1610,7 @@ do_update() {
 
   step "Downloading"
   for c in "${changed[@]}"; do
-    docker pull -q "${next[$c]}" >/dev/null || die "Could not download ${next[$c]}. Nothing was changed."
+    pull "${next[$c]}" || die "Could not download ${next[$c]}. Nothing was changed."
     ok "$c"
   done
 
@@ -1758,13 +1768,16 @@ public_checks() {
   else warn "https://$GATEWAY_DOMAIN does not answer from here (check from another computer too)"; fi
   if curl -fsS --max-time 5 "https://$LIVEKIT_DOMAIN/" >/dev/null 2>&1; then ok "https://$LIVEKIT_DOMAIN answers"
   else warn "https://$LIVEKIT_DOMAIN does not answer from here"; fi
-  local rc=0
-  curl -s -o /dev/null --max-time 5 "https://$TURN_DOMAIN/" 2>/dev/null || rc=$?
-  case $rc in
-    35|51|58|60) warn "The relay's certificate is not ready at $TURN_DOMAIN:443 yet" ;;
-    6|7|28) warn "Could not reach $TURN_DOMAIN:443 (firewall?)" ;;
-    *) ok "Relay TLS works at $TURN_DOMAIN:443" ;;
-  esac
+  # TURN over TLS answers no HTTP: what counts is that the TLS handshake completed with a valid certificate.
+  local rc=0 handshake
+  handshake=$(curl -s -o /dev/null --max-time 5 -w '%{time_appconnect}' "https://$TURN_DOMAIN/" 2>/dev/null) || rc=$?
+  if [[ $handshake != "" && $handshake != 0 && $handshake != 0.000000 ]]; then ok "Relay TLS works at $TURN_DOMAIN:443"
+  else
+    case $rc in
+      35|51|58|60) warn "The relay's certificate is not ready at $TURN_DOMAIN:443 yet" ;;
+      *) warn "Could not reach $TURN_DOMAIN:443 (firewall?)" ;;
+    esac
+  fi
 }
 
 cmd_status() {
@@ -1899,7 +1912,7 @@ first_pins() {
       pin=$(target_pin "$c") ||
         die "$(comp_ref "$c") is not published on Docker Hub yet. Nothing was started; your answers are saved in $DS_DIR/.env and are reused when you run this again."
     fi
-    if ! docker pull -q "$pin" >/dev/null; then
+    if ! pull "$pin"; then
       if [[ $(uname -m) != x86_64 ]]; then
         die "Could not download $pin for arm64: this build may not have an arm64 image yet. Nothing was started; run this again later."
       fi
