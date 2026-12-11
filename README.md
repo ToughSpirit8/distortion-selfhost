@@ -152,9 +152,23 @@ The tokens it needs stay in `/opt/distortion/.env`, readable by root only.
 
 ## Tuned for calls
 
-The installer applies the fixes measured on small production servers:
+The installer offers server-wide settings for calls. It shows each one with its current value, the new value and why, and applies them with one confirmation. Values are only ever raised; a larger value you already set is kept.
 
-- **Bigger UDP buffers.** `net.core.rmem_default` and `net.core.rmem_max` are persisted at a minimum of 4 MiB in `/etc/sysctl.d/99-zz-distortion-udp.conf`, preserving larger existing values. LiveKit takes the system default buffer size, and 208 KB dropped packets when traffic jumped. The standalone VPS optimizer also persists send-buffer headroom as described above.
+| Setting | Distortion | Why |
+|---|---|---|
+| `net.core.rmem_default` | 4 MB | The UDP receive buffer every socket gets. LiveKit never sets its own, and 208 KB dropped packets in calls |
+| `net.core.rmem_max` | 8 MB | The largest receive buffer a program may ask for |
+| `net.core.wmem_default` | 1 MB | The UDP send buffer: absorbs keyframe bursts to many listeners |
+| `net.core.wmem_max` | 8 MB | The largest send buffer a program may ask for |
+| `net.core.netdev_max_backlog` | 5000 | Incoming packets the network card may queue for the kernel (default 1000) |
+| `net.ipv4.tcp_congestion_control` | `bbr` | TCP only (signalling, TURN over TLS). Voice and video are UDP and unaffected |
+| Packet scheduler | unchanged | Measured: `fq_codel` and `fq` keep every flow's packets in order |
+
+They're written to `/etc/sysctl.d/99-zzz-distortion.conf`, applied at once and kept across reboots. Each value is read back: container-based VPSes (LXC, OpenVZ) can silently refuse them, and the script says so. Run `sudo distortion tune` to see or apply them again later.
+
+On Ubuntu 24.04 and 26.04 the installer also offers the **full server baseline** (`distortion optimize`, described above), off by default. It frees kdump's reserved memory, adds 2 GiB swap if there's none, caps Docker's logs and sets the time zone you chose for the nightly run.
+
+Also part of every install:
 - **Reserved memory for LiveKit.** It gets 200 MB reserved, so the system doesn't push it out of memory during a call.
 - **CPU priority for LiveKit.** It gets about 5× the CPU weight of the other containers, so media goes first when the server is busy.
 - **Capped logs.** Each container's logs and the system journal (200 MB) have size limits.
@@ -172,6 +186,7 @@ After installing, run these as root (`sudo`):
 | `distortion rollback` | Go back to the version before the last update, with its data |
 | `distortion backup` | Copy the data now (a few seconds of downtime) |
 | `distortion export-keys` | A password-protected copy of the server's keys, to keep on another computer |
+| `distortion tune` | Show and apply the server-wide network settings for calls, and offer the full server baseline |
 | `distortion ipwatch` | Follow a change of the public address. A timer runs it when address watching is on |
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
 | `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
@@ -211,6 +226,7 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `ACME_EMAIL` | Your email (optional) |
 | `CLOUDFLARE_API_TOKEN` | Create the DNS records at Cloudflare |
 | `HCLOUD_TOKEN`, `DIGITALOCEAN_TOKEN` | Open the ports in the Hetzner Cloud or DigitalOcean firewall |
+| `TUNE`, `BASELINE` | `no`/`yes`: apply the call settings (default yes) and the full server baseline (default no) |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |

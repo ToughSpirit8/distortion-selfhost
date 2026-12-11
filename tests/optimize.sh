@@ -77,9 +77,9 @@ sysctl() {
 }
 systemctl() { :; }
 host_tuning >/dev/null 2>&1
-grep -q '^net.core.rmem_default = 8388608$' /etc/sysctl.d/99-zz-distortion-udp.conf
-grep -q '^net.core.rmem_max = 16777216$' /etc/sysctl.d/99-zz-distortion-udp.conf
+grep -q '^net.core.rmem_default = 8388608$' /etc/sysctl.d/99-zzz-distortion.conf
+grep -q '^net.core.rmem_max = 16777216$' /etc/sysctl.d/99-zzz-distortion.conf
 TEST_RECEIVE_DEFAULT=212992 TEST_RECEIVE_MAX=212992 host_tuning >/dev/null 2>&1
-grep -q '^net.core.rmem_default = 4194304$' /etc/sysctl.d/99-zz-distortion-udp.conf
-grep -q '^net.core.rmem_max = 4194304$' /etc/sysctl.d/99-zz-distortion-udp.conf
+grep -q '^net.core.rmem_default = 4194304$' /etc/sysctl.d/99-zzz-distortion.conf
+grep -q '^net.core.rmem_max = 8388608$' /etc/sysctl.d/99-zzz-distortion.conf
 echo 'PASS: normal installer persists the UDP floor and preserves larger receive buffers'

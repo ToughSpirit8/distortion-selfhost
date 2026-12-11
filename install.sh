@@ -958,25 +958,79 @@ summary() {
 
 # ================================================================ host tuning for calls
 
-host_tuning() {
-  step "Tuning this host for calls"
-  # LiveKit never sets SO_RCVBUF, so its UDP sockets take net.core.rmem_default (208 KB by default): on a small host
-  # that dropped packets whenever incoming traffic jumped (measured 2026-12-08). rmem_max is only ever raised.
-  local f=/etc/sysctl.d/99-zz-distortion-udp.conf want=4194304 cur default
-  default=$(sysctl -n net.core.rmem_default 2>/dev/null || echo 0)
-  if ((default > want)); then want=$default; fi
-  cur=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-  if ((cur < want)); then cur=$want; fi
-  {
-    echo "# Distortion: LiveKit's UDP sockets take the default receive buffer; 208 KB dropped packets in calls."
-    echo "net.core.rmem_default = $want"
-    echo "net.core.rmem_max = $cur"
-  } >"$f"
-  if sysctl -p "$f" >/dev/null 2>&1; then ok "UDP receive buffer at least 4 MiB; larger settings preserved ($f)"
-  else warn "Could not apply $f (a container host may not allow it); calls can drop packets under load."; fi
+# The server-wide settings Distortion offers, as name|minimum|why. Values are only ever raised: a larger value the
+# owner already set is kept. Measured on the small production hosts (2026-12-08/11).
+TUNING=(
+  "net.core.rmem_default|4194304|UDP receive buffer every socket gets; LiveKit never sets its own, and 208 KB dropped packets in calls"
+  "net.core.rmem_max|8388608|largest receive buffer a program may ask for"
+  "net.core.wmem_default|1048576|UDP send buffer; absorbs keyframe bursts to many listeners"
+  "net.core.wmem_max|8388608|largest send buffer a program may ask for"
+  "net.core.netdev_max_backlog|5000|incoming packets the network card may queue for the kernel (default 1000)"
+)
+# 99-zzz: applied after the VPS baseline's 99-zz-vps-udp.conf at boot, so the larger values of the two win.
+TUNING_FILE=/etc/sysctl.d/99-zzz-distortion.conf
 
-  # Docker's own logs are capped per container in compose.yml; the journal is capped here, because an unbounded one
-  # (1.9 GB) once pushed a small host's load to 19.
+human() { # bytes -> 4 MB, else the number
+  local v=$1
+  if [[ $v =~ ^[0-9]+$ ]] && ((v >= 1048576 && v % 1048576 == 0)); then printf '%s MB' $((v / 1048576)); else printf '%s' "$v"; fi
+}
+
+host_tuning() {
+  step "Optimising this server for calls"
+  local row name want why cur new lines=() changes=0 cc avail
+  printf '  %s%-34s %-12s %-12s %s%s\n' "$B" "Setting" "Now" "Distortion" "Why" "$R" >&2
+  for row in "${TUNING[@]}"; do
+    IFS='|' read -r name want why <<<"$row"
+    cur=$(sysctl -n "$name" 2>/dev/null || true)
+    if [[ -z $cur ]]; then
+      printf '  %-34s %-12s %-12s %s\n' "$name" "-" "-" "not available on this host; skipped" >&2
+      continue
+    fi
+    new=$want
+    if [[ $cur =~ ^[0-9]+$ ]] && ((cur > want)); then new=$cur; fi
+    if [[ $cur != "$new" ]]; then changes=$((changes + 1)); fi
+    printf '  %-34s %-12s %-12s %s\n' "$name" "$(human "$cur")" "$(human "$new")" "$why" >&2
+    lines+=("$name = $new")
+  done
+  # BBR: TCP only (signalling, TURN over TLS, the 7881 fallback). Media is UDP and untouched; measured 2026-12-11: no
+  # reordering or loss under fq_codel or fq on an unsaturated link. The packet scheduler is left as it is.
+  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
+  if [[ " $avail " == *" bbr "* ]]; then
+    if [[ $cc != bbr ]]; then changes=$((changes + 1)); fi
+    printf '  %-34s %-12s %-12s %s\n' "net.ipv4.tcp_congestion_control" "$cc" "bbr" "TCP sending (signalling, TURN/TLS); voice and video are UDP and unaffected" >&2
+    lines+=("net.ipv4.tcp_congestion_control = bbr")
+  else
+    printf '  %-34s %-12s %-12s %s\n' "net.ipv4.tcp_congestion_control" "$cc" "$cc" "BBR is not available in this kernel; left as it is" >&2
+  fi
+  printf '  %-34s %-12s %-12s %s\n' "System journal size" "unlimited" "200 MB" "an unbounded journal once pushed a small host's load to 19" >&2
+  printf '  %-34s %-12s %-12s %s\n' "Packet scheduler" "$(tc qdisc show 2>/dev/null | awk 'NR==1{print $2}')" "unchanged" "measured: fq_codel and fq keep every flow in order" >&2
+  say ""
+  local default=y
+  if [[ ${TUNE:-} == [nN]* ]]; then default=n; fi
+  if ! confirm "Apply these server-wide settings?" "$default"; then
+    warn "Left as they are. Calls can drop packets under load; run 'sudo distortion tune' to apply later."
+    return 0
+  fi
+
+  {
+    echo "# Written by distortion: server-wide settings for calls. Values are only ever raised; 'distortion tune' rewrites it."
+    printf '%s\n' "${lines[@]}"
+  } >"$TUNING_FILE"
+  rm -f /etc/sysctl.d/99-zz-distortion-udp.conf /etc/sysctl.d/99-zz-distortion.conf
+  if [[ " $avail " == *" bbr "* ]]; then echo tcp_bbr >/etc/modules-load.d/distortion.conf; fi
+  # Each value is read back: some hosts (containers such as LXC or OpenVZ) accept a write and keep the old value.
+  local line key value failed=()
+  for line in "${lines[@]}"; do
+    key=${line%% =*}; value=${line##*= }
+    sysctl -w "$key=$value" >/dev/null 2>&1 || true
+    if [[ $(sysctl -n "$key" 2>/dev/null) != "$value" ]]; then failed+=("$key"); fi
+  done
+  if ((${#failed[@]} == 0)); then ok "Applied, and kept across reboots ($TUNING_FILE)"
+  else warn "This host did not take: ${failed[*]}. It is probably a container (LXC, OpenVZ) that keeps them for its host; the rest is applied. Ask the provider, or use a KVM server."; fi
+
+  # Docker's own logs are capped per container in compose.yml; the journal is capped here.
   if [[ -d /etc/systemd ]]; then
     mkdir -p /etc/systemd/journald.conf.d
     printf '[Journal]\nSystemMaxUse=200M\n' >/etc/systemd/journald.conf.d/50-distortion.conf
@@ -984,6 +1038,32 @@ host_tuning() {
     ok "System journal capped at 200 MB"
   fi
   ok "LiveKit runs with 200 MB of reserved memory and 5x the CPU weight of the other containers"
+}
+
+# The full server baseline (`distortion optimize`, the bundled VPS optimizer) offered on the hosts it supports. Off by
+# default: it changes things beyond calls. It gets the time zone chosen for Distortion's nightly run, never Moscow.
+offer_baseline() {
+  local version tz
+  version=$(. /etc/os-release 2>/dev/null; echo "${ID:-}-${VERSION_ID:-}")
+  [[ $version == ubuntu-24.04 || $version == ubuntu-26.04 ]] || return 0
+  tz=${DISTORTION_UPDATE_TIMEZONE:-$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)}
+  say ""
+  say "  ${B}Full server baseline${R} (optional, beyond calls):"
+  say "    frees the memory kdump reserves for crash dumps, adds 2 GiB swap if there is none (swappiness 10),"
+  say "    caps Docker's own logs and prunes unused images daily, and sets the system time zone to $tz."
+  say "    Existing swap and Docker settings are kept; replaced files are backed up in /var/backups/vps-optimize/."
+  say "    Preview it any time with: sudo distortion optimize --dry-run"
+  local default=n
+  if [[ ${BASELINE:-} == [yY]* ]]; then default=y; fi
+  if confirm "Apply the full server baseline too?" "$default"; then
+    cmd_optimize --apply --timezone "$tz" || warn "The baseline stopped; see its output above. Distortion does not depend on it."
+  fi
+}
+
+cmd_tune() {
+  need_root
+  host_tuning
+  offer_baseline
 }
 
 # ================================================================ rendering (compose.yml and the two configs)
@@ -1738,7 +1818,7 @@ cmd_uninstall() {
   ids=$(docker ps -aq --filter "label=com.docker.compose.project=distortion" 2>/dev/null || true)
   # shellcheck disable=SC2086 # one id per word
   [[ -z $ids ]] || docker rm -f $ids >/dev/null
-  rm -f "$DS_BIN" /etc/sysctl.d/99-zz-distortion-udp.conf /etc/systemd/journald.conf.d/50-distortion.conf
+  rm -f "$DS_BIN" /etc/sysctl.d/99-zz-distortion-udp.conf /etc/sysctl.d/99-zz-distortion.conf /etc/sysctl.d/99-zzz-distortion.conf /etc/modules-load.d/distortion.conf /etc/systemd/journald.conf.d/50-distortion.conf
   ok "Containers, timer and command removed"
   [[ -d $DS_DIR ]] || return 0
   say ""
@@ -1873,6 +1953,7 @@ cmd_install() {
 
   lock_or_die
   host_tuning
+  offer_baseline
   prepare_dirs
   first_pins
   render_all
@@ -1933,6 +2014,7 @@ After installing (as root):
   distortion rollback            back to the version before the last update, with its data
   distortion backup [--now]      copy the data now (a few seconds of downtime)
   distortion export-keys         a password-protected copy of the server's keys, to keep elsewhere
+  distortion tune                show and apply the server-wide network settings for calls
   distortion ipwatch             follow a change of the public address (run by a timer when turned on)
   distortion autoupdate on|off|time HH:MM [Zone]
   distortion apply               rewrite the configuration from $DS_DIR/.env and restart what changed
@@ -1952,7 +2034,7 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --now) NOW=1 ;;
       -h|--help|help) usage; return ;;
-      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys)
+      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune)
         if [[ ${#rest[@]} == 0 && $cmd == install && $arg != install ]]; then cmd=$arg; else rest+=("$arg"); fi ;;
       *) if [[ $cmd == autoupdate ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
     esac
@@ -1960,7 +2042,7 @@ main() {
   trap 'on_error $LINENO' ERR
   open_tty
   case $cmd in
-    install|rollback|uninstall|self-update|export-keys)
+    install|rollback|uninstall|self-update|export-keys|tune)
       if [[ $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
         die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
       fi ;;
@@ -1980,6 +2062,7 @@ main() {
     uninstall) cmd_uninstall ;;
     ipwatch) cmd_ipwatch ;;
     export-keys) cmd_export_keys ;;
+    tune) cmd_tune ;;
   esac
 }
 
