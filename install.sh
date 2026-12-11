@@ -154,6 +154,9 @@ choose() {
 # ================================================================ settings files
 
 # Defaults; the installer's answers and /opt/distortion/.env replace them.
+# The relay's UDP port (another one where something else owns 3478, e.g. a NetBird host) and the addresses the
+# gateway's port is published on (127.0.0.1, plus e.g. a Docker bridge address a reverse proxy in a container reaches).
+DISTORTION_TURN_UDP_PORT="${TURN_UDP_PORT:-3478}" DISTORTION_GATEWAY_BIND="${GATEWAY_BIND:-127.0.0.1}"
 DISTORTION_TLS="" DISTORTION_AUTO_UPDATE="" DISTORTION_UPDATE_TIME="" DISTORTION_UPDATE_TIMEZONE=""
 GATEWAY_DOMAIN="${GATEWAY_DOMAIN:-}" LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}" TURN_DOMAIN="${TURN_DOMAIN:-}"
 ACME_EMAIL="${ACME_EMAIL:-}" LIVEKIT_KEYS="" NODE_PUBLIC_IP="${NODE_PUBLIC_IP:-}" RTC_INTERFACE="${RTC_INTERFACE:-}"
@@ -727,23 +730,23 @@ check_ports() {
   for p in 7880 7881 5349 8082; do
     if port_busy tcp "$p"; then busy+=("$p/tcp"); fi
   done
-  if port_busy udp 3478; then busy+=("3478/udp"); fi
+  if port_busy udp "$DISTORTION_TURN_UDP_PORT"; then busy+=("$DISTORTION_TURN_UDP_PORT/udp"); fi
   ((${#busy[@]} == 0)) || die "These ports are already in use on this server: ${busy[*]}. Distortion needs them."
   ok "The ports Distortion needs are free"
 }
 
-FIREWALL_RULES=("80/tcp" "443/tcp" "7881/tcp" "3478/udp" "50000:51000/udp" "30000:40000/udp")
+firewall_rules() { printf '%s\n' 80/tcp 443/tcp 7881/tcp "$DISTORTION_TURN_UDP_PORT/udp" 50000:51000/udp 30000:40000/udp; }
 # The same ports as protocol:port for the provider APIs and iptables.
-OPEN_PORTS=(tcp:80 tcp:443 tcp:7881 udp:3478 udp:50000-51000 udp:30000-40000)
+open_ports() { printf '%s\n' tcp:80 tcp:443 tcp:7881 "udp:$DISTORTION_TURN_UDP_PORT" udp:50000-51000 udp:30000-40000; }
 PROVIDER=""
 
 firewall() {
   step "Firewall"
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    say "  ufw is active. Distortion needs: ${FIREWALL_RULES[*]}"
+    say "  ufw is active. Distortion needs: $(firewall_rules | tr "\n" " ")"
     if confirm "Open them in ufw?" y; then
       local r
-      for r in "${FIREWALL_RULES[@]}"; do ufw allow "$r" >/dev/null; done
+      while IFS= read -r r; do ufw allow "$r" >/dev/null; done < <(firewall_rules)
       ok "ufw rules added"
     else
       warn "Open them yourself, or calls will not connect."
@@ -763,7 +766,7 @@ fix_iptables() {
   if ! grep -qE -- '-P INPUT DROP|-j (REJECT|DROP)' <<<"$rules"; then ok "No local firewall rules block Distortion"; return 0; fi
   warn "This server's own iptables rules block incoming traffic (Oracle Cloud images ship like this)."
   if ! confirm "Allow Distortion's ports in iptables?" y; then warn "Open them yourself, or calls will not connect."; return 0; fi
-  for p in "${OPEN_PORTS[@]}"; do
+  for p in $(open_ports); do
     proto=${p%%:*}; port=${p#*:}; port=${port/-/:}
     iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
   done
@@ -797,7 +800,7 @@ detect_provider() {
 }
 
 provider_firewall() {
-  local ports="TCP 80, 443, 7881 and UDP 3478, 50000-51000, 30000-40000, from anywhere (0.0.0.0/0)"
+  local ports="TCP 80, 443, 7881 and UDP $DISTORTION_TURN_UDP_PORT, 50000-51000, 30000-40000, from anywhere (0.0.0.0/0)"
   case $PROVIDER in
     hetzner)
       say "  This is a Hetzner Cloud server."
@@ -822,7 +825,7 @@ provider_firewall() {
     aws) say "  ${B}This is an AWS EC2 server.${R} EC2 console → Instances → this instance → Security → its security group →"
          say "  Edit inbound rules → add $ports." ;;
     gcp) say "  ${B}This is a Google Cloud VM.${R} VPC network → Firewall → Create firewall rule: Ingress, all instances"
-         say "  (or this VM's network tag), source 0.0.0.0/0, tcp:80,443,7881 and udp:3478,50000-51000,30000-40000." ;;
+         say "  (or this VM's network tag), source 0.0.0.0/0, tcp:80,443,7881 and udp:$DISTORTION_TURN_UDP_PORT,50000-51000,30000-40000." ;;
     azure) say "  ${B}This is an Azure VM.${R} The VM → Networking → Network settings → Create port rule → Inbound:"
            say "  add $ports." ;;
     oracle) say "  ${B}This is an Oracle Cloud server.${R} Networking → Virtual cloud networks → this VCN → Security Lists"
@@ -848,7 +851,7 @@ hetzner_firewall() {
   fi
   resp=$(curl -fsS --max-time 15 -H "Authorization: Bearer $token" "https://api.hetzner.cloud/v1/firewalls?name=distortion-$id") || return 1
   if [[ $(json_eval 'len(d["firewalls"])' <<<"$resp") != 0 ]]; then ok "The Hetzner firewall distortion-$id is already there"; return 0; fi
-  for p in "${OPEN_PORTS[@]}"; do
+  for p in $(open_ports); do
     rules+="${rules:+,}{\"direction\":\"in\",\"protocol\":\"${p%%:*}\",\"port\":\"${p#*:}\",\"source_ips\":[\"0.0.0.0/0\",\"::/0\"],\"description\":\"Distortion\"}"
   done
   body="{\"name\":\"distortion-$id\",\"rules\":[$rules],\"apply_to\":[{\"type\":\"server\",\"server\":{\"id\":$id}}]}"
@@ -867,7 +870,7 @@ do_firewall() {
   if [[ -z $fid ]]; then
     ok "No DigitalOcean firewall lists this droplet: nothing to open there (one applied by tag is not checked)"; return 0
   fi
-  for p in "${OPEN_PORTS[@]}"; do
+  for p in $(open_ports); do
     rules+="${rules:+,}{\"protocol\":\"${p%%:*}\",\"ports\":\"${p#*:}\",\"sources\":{\"addresses\":[\"0.0.0.0/0\",\"::/0\"]}}"
   done
   curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
@@ -938,6 +941,8 @@ write_env() {
     echo "RTC_INTERFACE=$RTC_INTERFACE"
     echo "RTC_BEHIND_NAT=$BEHIND_NAT"
     echo "DISTORTION_IP_WATCH=$DISTORTION_IP_WATCH"
+    echo "DISTORTION_TURN_UDP_PORT=$DISTORTION_TURN_UDP_PORT"
+    echo "DISTORTION_GATEWAY_BIND=$DISTORTION_GATEWAY_BIND"
     # Kept only for following an address change (distortion ipwatch); this file is readable by root alone.
     echo "DISTORTION_DUCKDNS_NAME=$DISTORTION_DUCKDNS_NAME"
     echo "DISTORTION_DUCKDNS_TOKEN=$DISTORTION_DUCKDNS_TOKEN"
@@ -1111,7 +1116,7 @@ logging:
 turn:
   enabled: true
   domain: $TURN_DOMAIN
-  udp_port: 3478
+  udp_port: $DISTORTION_TURN_UDP_PORT
   # TLS for the relay is terminated in front of LiveKit (the bundled Caddy or your proxy) and arrives here decrypted.
   tls_port: 5349
   external_tls: true
@@ -1218,6 +1223,17 @@ render_compose() {
     hosts="    extra_hosts:
       - \"$LIVEKIT_DOMAIN:host-gateway\""
   fi
+  # The gateway's port on each listed address: 127.0.0.1 for the bundled Caddy and LiveKit's webhook, plus any address a
+  # reverse proxy in a container reaches (DISTORTION_GATEWAY_BIND, comma-separated).
+  local binds="" address
+  for address in ${DISTORTION_GATEWAY_BIND//,/ }; do
+    valid_ipv4 "$address" || die "DISTORTION_GATEWAY_BIND: '$address' is not an IPv4 address."
+    binds+="      - \"$address:8082:8080\"
+"
+  done
+  if [[ ",$DISTORTION_GATEWAY_BIND," != *,127.0.0.1,* ]]; then binds+="      - \"127.0.0.1:8082:8080\"
+"; fi
+  binds=${binds%$'\n'}
   cat >"$DS_DIR/compose.yml.new" <<EOF
 # Written by distortion $SCRIPT_VERSION; your changes are replaced. Settings live in $DS_DIR/.env,
 # image digests in $DS_DIR/state/images.env. Run: distortion apply
@@ -1239,8 +1255,8 @@ services:
       Storage__KeyFile: /app/secrets/db-key
       LiveKit__Url: wss://$LIVEKIT_DOMAIN
       LiveKit__Keys: \${LIVEKIT_KEYS:?}
-      LiveKit__StunUrl: stun:$TURN_DOMAIN:3478
-      LiveKit__TurnUdpUrl: turn:$TURN_DOMAIN:3478?transport=udp
+      LiveKit__StunUrl: stun:$TURN_DOMAIN:$DISTORTION_TURN_UDP_PORT
+      LiveKit__TurnUdpUrl: turn:$TURN_DOMAIN:$DISTORTION_TURN_UDP_PORT?transport=udp
       LiveKit__TurnTlsUrl: turns:$TURN_DOMAIN:443?transport=tcp
       LiveKit__TurnTtlSeconds: "300"
       Voice__RoomsFile: data/rooms.json
@@ -1283,7 +1299,7 @@ services:
       - $DS_DIR/claims:/app/claims
 $hosts
     ports:
-      - "127.0.0.1:8082:8080"
+$binds
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     logging: *logging
@@ -1773,18 +1789,18 @@ reach_checks() {
     else warn "TCP $port did not answer: check this server's firewall and the provider's"; fi
   done
   if command -v python3 >/dev/null; then
-    # A STUN binding request: LiveKit's TURN server answers it on UDP 3478.
-    answer=$(timeout 6 python3 - "$ip" <<'PY' 2>/dev/null || true
+    # A STUN binding request: LiveKit's TURN server answers it on its UDP port.
+    answer=$(timeout 6 python3 - "$ip" "$DISTORTION_TURN_UDP_PORT" <<'PY' 2>/dev/null || true
 import os, socket, struct, sys
 tid = os.urandom(12)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
-s.sendto(struct.pack("!HHI", 1, 0, 0x2112A442) + tid, (sys.argv[1], 3478))
+s.sendto(struct.pack("!HHI", 1, 0, 0x2112A442) + tid, (sys.argv[1], int(sys.argv[2])))
 data, _ = s.recvfrom(2048)
 print("ok" if data[:2] == b"\x01\x01" and data[8:20] == tid else "bad")
 PY
 )
-    if [[ $answer == ok ]]; then ok "UDP 3478 answers STUN (voice can flow over UDP)"
-    else warn "UDP 3478 did not answer STUN: open UDP 3478, 50000-51000 and 30000-40000"; fi
+    if [[ $answer == ok ]]; then ok "UDP $DISTORTION_TURN_UDP_PORT answers STUN (voice can flow over UDP)"
+    else warn "UDP $DISTORTION_TURN_UDP_PORT did not answer STUN: open UDP $DISTORTION_TURN_UDP_PORT, 50000-51000 and 30000-40000"; fi
   fi
   say "  ${DIM}From inside, a provider's firewall can stay unnoticed. To be sure, test a call from another network.${R}"
 }

@@ -226,6 +226,8 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `ACME_EMAIL` | Your email (optional) |
 | `CLOUDFLARE_API_TOKEN` | Create the DNS records at Cloudflare |
 | `HCLOUD_TOKEN`, `DIGITALOCEAN_TOKEN` | Open the ports in the Hetzner Cloud or DigitalOcean firewall |
+| `TURN_UDP_PORT` | The relay's UDP port, default 3478. Use another where something else owns 3478 (e.g. a NetBird host) |
+| `GATEWAY_BIND` | Extra addresses the gateway's port 8082 is published on, comma-separated (127.0.0.1 is always included), e.g. a Docker bridge address your reverse proxy container reaches |
 | `TUNE`, `BASELINE` | `no`/`yes`: apply the call settings (default yes) and the full server baseline (default no) |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
