@@ -31,6 +31,53 @@ less install.sh
 sudo bash install.sh
 ```
 
+## VPS optimizations
+
+You can tune an Ubuntu **24.04 or 26.04 systemd VPS** without installing
+Distortion. Preview the changes first:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash -s -- optimize --dry-run
+```
+
+Apply the baseline:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash -s -- optimize --apply
+```
+
+This removes unused kdump/crashkernel memory reservation, creates 2 GiB swap if
+none is configured, sets swappiness to 10, enables BBR/fq when supported, sets the
+timezone to Europe/Moscow, caps the system journal, and configures Docker log
+rotation and daily image retention when Docker is installed. It preserves
+existing swap and custom Docker settings. UDP socket buffers are configured
+permanently: receive default at least **4 MiB**, receive/send maximums at least
+**4 MiB**, with larger existing values preserved. These settings apply immediately
+and at boot through `/etc/sysctl.d/99-zz-vps-udp.conf`. Existing sockets generally
+need to reopen before a changed default applies; an application restart can be
+scheduled later. Other timezones use `--timezone UTC`
+(or another installed zone). Use `--keep-kdump` if you need kernel crash dumps.
+Removing an active crashkernel reservation requires a later manual reboot.
+
+Weekly full OS updates are optional. To schedule them at 05:00 on Sunday and
+allow that job to reboot when needed, add `--upgrade-day 0 --allow-auto-reboot`.
+Choose different days for redundant servers. Without those flags the current OS
+update schedule is preserved. `--nonlocal-bind` is an additional opt-in for VPN
+edges that must bind an address before the VPN starts. See every option with
+`bash install.sh optimize --help`, or `sudo distortion optimize --help` after
+installing Distortion.
+
+The optimizer backs up replaced configuration under
+`/var/backups/vps-optimize/`. The installer itself never reboots or restarts
+Docker. New Docker logging defaults require a planned daemon restart and
+container recreation. Failed runs can leave partial changes; review the output
+and backups before retrying. Kernel/package/service operations were tested with
+container fixtures, not a live VPS reboot.
+
+The self-contained [vps-optimize.sh](vps-optimize.sh) is also directly downloadable;
+`install.sh optimize` verifies its SHA256 before execution. This is separate from
+Distortion's automatic tuning for calls and its nightly application updates.
+
 ## What you need
 
 - A server with its own public IPv4 address: a VPS, a dedicated server, or a home machine with port forwarding.
@@ -107,7 +154,7 @@ The tokens it needs stay in `/opt/distortion/.env`, readable by root only.
 
 The installer applies the fixes measured on small production servers:
 
-- **Bigger UDP buffers.** `net.core.rmem_default` is raised to 4 MB, in `/etc/sysctl.d/99-zz-distortion-udp.conf`. LiveKit takes the system default buffer size, and 208 KB dropped packets when traffic jumped.
+- **Bigger UDP buffers.** `net.core.rmem_default` and `net.core.rmem_max` are persisted at a minimum of 4 MiB in `/etc/sysctl.d/99-zz-distortion-udp.conf`, preserving larger existing values. LiveKit takes the system default buffer size, and 208 KB dropped packets when traffic jumped. The standalone VPS optimizer also persists send-buffer headroom as described above.
 - **Reserved memory for LiveKit.** It gets 200 MB reserved, so the system doesn't push it out of memory during a call.
 - **CPU priority for LiveKit.** It gets about 5× the CPU weight of the other containers, so media goes first when the server is busy.
 - **Capped logs.** Each container's logs and the system journal (200 MB) have size limits.

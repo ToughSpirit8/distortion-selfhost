@@ -20,8 +20,10 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-10"
+SCRIPT_VERSION="2026-12-11"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
+OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
+OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
 DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
 DS_IMAGE_BASE="${DS_IMAGE_BASE:-docker.io/toughspirit}"
@@ -960,14 +962,17 @@ host_tuning() {
   step "Tuning this host for calls"
   # LiveKit never sets SO_RCVBUF, so its UDP sockets take net.core.rmem_default (208 KB by default): on a small host
   # that dropped packets whenever incoming traffic jumped (measured 2026-12-08). rmem_max is only ever raised.
-  local f=/etc/sysctl.d/99-zz-distortion-udp.conf want=4194304 cur
+  local f=/etc/sysctl.d/99-zz-distortion-udp.conf want=4194304 cur default
+  default=$(sysctl -n net.core.rmem_default 2>/dev/null || echo 0)
+  if ((default > want)); then want=$default; fi
   cur=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+  if ((cur < want)); then cur=$want; fi
   {
     echo "# Distortion: LiveKit's UDP sockets take the default receive buffer; 208 KB dropped packets in calls."
     echo "net.core.rmem_default = $want"
-    if ((cur < want)); then echo "net.core.rmem_max = $want"; fi
+    echo "net.core.rmem_max = $cur"
   } >"$f"
-  if sysctl -p "$f" >/dev/null 2>&1; then ok "UDP receive buffer 4 MB ($f)"
+  if sysctl -p "$f" >/dev/null 2>&1; then ok "UDP receive buffer at least 4 MiB; larger settings preserved ($f)"
   else warn "Could not apply $f (a container host may not allow it); calls can drop packets under load."; fi
 
   # Docker's own logs are capped per container in compose.yml; the journal is capped here, because an unbounded one
@@ -1884,6 +1889,37 @@ cmd_install() {
   closing
 }
 
+# Download the self-contained VPS optimizer without requiring a Distortion install.
+# Its arguments are separate from the application installer's options.
+cmd_optimize() (
+  set -Eeuo pipefail
+  if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    cat <<'HELP'
+Usage: distortion optimize [--dry-run | --apply] [options]
+Ubuntu 24.04/26.04 systemd hosts. Default: preview; no Distortion installation needed.
+  --swap-gib 1..32       Swap creation size (default 2 GiB; preserve existing swap)
+  --timezone ZONE        Timezone (default Europe/Moscow)
+  --keep-kdump           Preserve kernel crash dumps and reserved memory
+  --nonlocal-bind        Allow binding before a VPN address exists (edge hosts)
+  --upgrade-day 0..6     Opt into weekly full OS upgrades at 05:00 (Sunday=0)
+  --allow-auto-reboot    Allow the weekly job to reboot when needed (opt-in)
+The installer never reboots or restarts Docker. Config files are backed up.
+HELP
+    return
+  fi
+  need_root
+  command -v curl >/dev/null || die "curl is required."
+  command -v sha256sum >/dev/null || die "sha256sum is required."
+  local tmp
+  tmp=$(mktemp)
+  trap 'rm -f -- "$tmp"' EXIT
+  curl -fsSL --connect-timeout 15 --max-time 120 "$OPTIMIZER_URL" -o "$tmp" || die "Could not download $OPTIMIZER_URL"
+  printf '%s  %s\n' "$OPTIMIZER_SHA256" "$tmp" | sha256sum --check --status ||
+    die "The downloaded optimizer does not match this installer. Download the latest install.sh and try again."
+  bash -n "$tmp" || die "The downloaded optimizer is damaged; nothing changed."
+  bash "$tmp" "$@"
+)
+
 usage() {
   cat >&2 <<EOF
 Distortion self-host ($SCRIPT_VERSION)
@@ -1901,6 +1937,7 @@ After installing (as root):
   distortion autoupdate on|off|time HH:MM [Zone]
   distortion apply               rewrite the configuration from $DS_DIR/.env and restart what changed
   distortion self-update         get the newest version of this script
+  distortion optimize [options]  preview/apply VPS tuning (see optimize --help)
   distortion uninstall           remove (keeps your data unless you confirm)
 
 Options:  --yes   take every default and the answers given as environment variables (see README)
@@ -1908,6 +1945,7 @@ EOF
 }
 
 main() {
+  if [[ ${1:-} == optimize ]]; then shift; cmd_optimize "$@"; return; fi
   local cmd=install arg rest=()
   for arg in "$@"; do
     case $arg in
