@@ -65,17 +65,24 @@ open_tty() {
   if { exec 3</dev/tty; } 2>/dev/null; then HAVE_TTY=1; else exec 3</dev/null; fi
 }
 
+# read_line "Question" "pre-filled text" -> REPLY: one line from the terminal with line editing (arrows, Home/End,
+# Ctrl-A/E, history) and the default already typed in, ready to change or accept with Enter.
+read_line() {
+  local ans
+  # \001 … \002 tell readline that the colour codes take no room on screen, so long answers wrap correctly.
+  IFS= read -e -r -i "${2-}" -p $'\001'"$B"$'\002'"  $1: "$'\001'"$R"$'\002' ans <&3 || die "No input."
+  REPLY=$ans
+}
+
 # ask "Question" "default" -> REPLY
 ask() {
-  local prompt=$1 def=${2-} ans
+  local prompt=$1 def=${2-}
   if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then
     [[ -n $def ]] || die "No terminal to ask \"$prompt\". Run it in a terminal, or give the answer as an environment variable (see README)."
     REPLY=$def; say "  $prompt: $def"; return
   fi
-  if [[ -n $def ]]; then printf '%s  %s %s[%s]%s: ' "$B" "$prompt" "$DIM" "$def" "$R" >&2
-  else printf '%s  %s%s: ' "$B" "$prompt" "$R" >&2; fi
-  IFS= read -r ans <&3 || die "No input."
-  REPLY=${ans:-$def}
+  read_line "$prompt" "$def"
+  REPLY=${REPLY:-$def}
 }
 
 # ask_secret "Question" "default" -> REPLY (never shown)
@@ -99,11 +106,13 @@ ask_opt() {
     if [[ -n $def && $secret == 0 ]]; then say "  $prompt: $def"; fi
     return
   fi
-  if [[ -n $def && $secret == 0 ]]; then printf '%s  %s %s[%s]%s: ' "$B" "$prompt" "$DIM" "$def" "$R" >&2
-  else printf '%s  %s%s: ' "$B" "$prompt" "$R" >&2; fi
-  if [[ $secret == 1 ]]; then IFS= read -rs ans <&3 || die "No input."; printf '\n' >&2
-  else IFS= read -r ans <&3 || die "No input."; fi
-  REPLY=${ans:-$def}
+  if [[ $secret == 1 ]]; then
+    printf '%s  %s%s: ' "$B" "$prompt" "$R" >&2
+    IFS= read -rs ans <&3 || die "No input."; printf '\n' >&2
+    REPLY=${ans:-$def}
+  else
+    read_line "$prompt" "$def"
+  fi
 }
 
 # json_eval 'python expression over d' < json -> the value, or nothing (the provider APIs; needs python3)
@@ -122,9 +131,8 @@ confirm() {
   if [[ $def == y ]]; then hint="Y/n"; else hint="y/N"; fi
   if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then [[ $def == y ]]; return; fi
   while :; do
-    printf '%s  %s [%s]: %s' "$B" "$1" "$hint" "$R" >&2
-    IFS= read -r ans <&3 || die "No input."
-    ans=${ans:-$def}
+    read_line "$1 [$hint]" ""
+    ans=${REPLY:-$def}
     case ${ans,,} in y|yes) return 0 ;; n|no) return 1 ;; esac
   done
 }
@@ -507,7 +515,10 @@ dns_ready() {
     elif [[ -n $first ]] && cloudflare_ip "$first"; then
       warn "$name → $first, Cloudflare's proxy (orange cloud): switch it to \"DNS only\" (grey cloud), voice cannot pass the proxy"
       all=1
-    else warn "$name → ${got:-nothing yet}"; all=1; fi
+    elif [[ -n $first ]]; then
+      warn "$name → ${got% }: that is another server. Change its A record to $NODE_PUBLIC_IP"
+      all=1
+    else warn "$name → nothing yet: create its A record ($NODE_PUBLIC_IP)"; all=1; fi
   done
   return $all
 }
@@ -600,8 +611,8 @@ wait_dns() {
       ((tries < 30)) || die "The names still do not point at $NODE_PUBLIC_IP after 5 minutes."
       sleep 10; continue
     fi
-    say "  DNS changes can take a few minutes to appear."
-    ask "Press Enter to check again, or type 'skip' to continue anyway" ""
+    say "  After you change a record, resolvers can keep the old answer for up to 5 minutes."
+    read_line "Press Enter to check again, or type 'skip' to continue anyway" ""
     if [[ ${REPLY,,} == skip ]]; then
       warn "Continuing without working DNS: HTTPS certificates will fail until the names point here."
       return
@@ -617,18 +628,27 @@ choose_domains() {
   say "    turn     – a relay for people behind strict firewalls"
   say ""
   local mode=1
-  case ${DOMAIN_MODE:-} in own) mode=1 ;; sslip) mode=2 ;; duckdns) mode=3 ;; other) mode=4 ;; esac
+  case ${DOMAIN_MODE:-} in own|other) mode=1 ;; sslip) mode=2 ;; duckdns) mode=3 ;; esac
   choose "Which names will you use?" "$mode" \
-    "My own domain (recommended: you create three DNS records)" \
-    "A free sslip.io name made from the IP (nothing to set up)" \
-    "A free DuckDNS name (you need a duckdns.org account)" \
-    "Another dynamic-DNS name that answers for its subdomains (*.name)"
+    "My own names (recommended: you create three DNS records)" \
+    "Free sslip.io names made from the IP (nothing to set up)" \
+    "A free DuckDNS name (you need a duckdns.org account)"
 
-  local base="" kind=$REPLY sub="" token="" answer n
+  local base="" kind=$REPLY sub="" token="" answer n gw
   case $kind in
     1)
-      ask "Your domain (e.g. example.com; the names become gateway.example.com, …)" "${BASE_DOMAIN:-}"
-      base=${REPLY,,}; valid_domain "$base" || die "'$base' is not a domain name."
+      # Asked straight: the gateway's name, then the other two pre-filled after its pattern (editable).
+      if [[ -z ${GATEWAY_DOMAIN:-} && -n ${BASE_DOMAIN:-} ]]; then GATEWAY_DOMAIN="gateway.${BASE_DOMAIN,,}"; fi
+      ask "Gateway name (e.g. chat.example.com)" "${GATEWAY_DOMAIN:-}"
+      gw=${REPLY,,}; valid_domain "$gw" || die "'$gw' is not a domain name."
+      GATEWAY_DOMAIN=$gw
+      if [[ $gw == *gateway* ]]; then
+        LIVEKIT_DOMAIN=${LIVEKIT_DOMAIN:-${gw/gateway/livekit}}; TURN_DOMAIN=${TURN_DOMAIN:-${gw/gateway/turn}}
+      else
+        LIVEKIT_DOMAIN=${LIVEKIT_DOMAIN:-livekit.${gw#*.}}; TURN_DOMAIN=${TURN_DOMAIN:-turn.${gw#*.}}
+      fi
+      ask "Voice name" "$LIVEKIT_DOMAIN"; LIVEKIT_DOMAIN=${REPLY,,}
+      ask "Relay name" "$TURN_DOMAIN"; TURN_DOMAIN=${REPLY,,}
       ;;
     2)
       base="${NODE_PUBLIC_IP//./-}.sslip.io"
@@ -646,15 +666,11 @@ choose_domains() {
       ok "$sub.duckdns.org now points at $NODE_PUBLIC_IP (the token is not saved; run this again if your IP changes)"
       base="$sub.duckdns.org"
       ;;
-    4)
-      ask "The name (its subdomains must point at this server too)" "${BASE_DOMAIN:-}"
-      base=${REPLY,,}; valid_domain "$base" || die "'$base' is not a domain name."
-      ;;
   esac
-
-  ask "Gateway name" "${GATEWAY_DOMAIN:-gateway.$base}"; GATEWAY_DOMAIN=${REPLY,,}
-  ask "Voice name"   "${LIVEKIT_DOMAIN:-livekit.$base}"; LIVEKIT_DOMAIN=${REPLY,,}
-  ask "Relay name"   "${TURN_DOMAIN:-turn.$base}";       TURN_DOMAIN=${REPLY,,}
+  if [[ -n $base ]]; then
+    GATEWAY_DOMAIN="gateway.$base" LIVEKIT_DOMAIN="livekit.$base" TURN_DOMAIN="turn.$base"
+    say "  Names: $GATEWAY_DOMAIN, $LIVEKIT_DOMAIN, $TURN_DOMAIN"
+  fi
   for n in "$GATEWAY_DOMAIN" "$LIVEKIT_DOMAIN" "$TURN_DOMAIN"; do valid_domain "$n" || die "'$n' is not a domain name."; done
   [[ $GATEWAY_DOMAIN != "$LIVEKIT_DOMAIN" && $GATEWAY_DOMAIN != "$TURN_DOMAIN" && $LIVEKIT_DOMAIN != "$TURN_DOMAIN" ]] ||
     die "The three names must be different."

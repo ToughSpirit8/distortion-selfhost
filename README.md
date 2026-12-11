@@ -49,14 +49,15 @@ Distortion uses three names, for example:
 | `livekit.example.com` | Voice and video |
 | `turn.example.com` | A relay for people behind strict firewalls |
 
-The script offers four ways to get them:
+The script offers three ways to get them:
 
-- **Your own domain** (recommended): create three `A` records pointing at the server's IP.
+- **Your own names** (recommended): type the gateway's name. The script fills in the other two after its pattern (`chat-gateway.example.com` gives `chat-livekit.example.com` and `chat-turn.example.com`), and you can edit them. Create three `A` records pointing at the server's IP. A dynamic-DNS name of your own works the same way.
   - **DNS at Cloudflare:** the script notices and offers to create the records itself. Paste an API token made with the "Edit zone DNS" template.
   - **Cloudflare's proxy:** it has to be off ("DNS only", grey cloud), because voice can't pass through it. The script tells you when a name still goes through the proxy.
 - **sslip.io**: free names made from your IP, with nothing to set up. Good for trying Distortion out. Because the names are shared, certificates can hit Let's Encrypt's weekly limits.
 - **DuckDNS**: a free `yourname.duckdns.org`. You need a duckdns.org account and its token. The script sets the IP for you and uses `gateway.yourname.duckdns.org` and so on.
-- **Another dynamic-DNS name**: any service whose subdomains (`*.yourname`) also point at your server.
+
+If a name points somewhere else, the script tells you which address it found and what to change it to.
 
 ## Ports
 
@@ -150,14 +151,14 @@ Give the answers as environment variables and add `--yes`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo \
-  DOMAIN_MODE=own BASE_DOMAIN=example.com ACME_EMAIL=you@example.com \
+  DOMAIN_MODE=own GATEWAY_DOMAIN=gateway.example.com ACME_EMAIL=you@example.com \
   bash -s -- --yes
 ```
 
 | Variable | Meaning |
 |---|---|
-| `DOMAIN_MODE` | `own`, `sslip`, `duckdns` or `other` |
-| `BASE_DOMAIN` | Base name for `own` and `other` |
+| `DOMAIN_MODE` | `own`, `sslip` or `duckdns` |
+| `GATEWAY_DOMAIN` | The gateway's name for `own`. The other two follow its pattern unless set below |
 | `DUCKDNS_NAME`, `DUCKDNS_TOKEN` | For `duckdns` |
 | `GATEWAY_DOMAIN`, `LIVEKIT_DOMAIN`, `TURN_DOMAIN` | Set the three names exactly |
 | `ACME_EMAIL` | Your email (optional) |
