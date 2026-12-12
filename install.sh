@@ -20,7 +20,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-12.2"
+SCRIPT_VERSION="2026-12-12.3"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -58,7 +58,7 @@ on_error() {
 
 history_log() {
   mkdir -p "$DS_DIR/state"
-  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$DS_DIR/state/history.log"
+  printf '%s %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*" >>"$DS_DIR/state/history.log"
 }
 
 # ================================================================ input (from the terminal: under curl|bash, stdin is this script)
@@ -361,12 +361,12 @@ take_snapshot() { # kind keep -> path on stdout; the writers must be stopped
     warn "Not enough free disk for a copy of the data (needs $((need / 1024)) MB plus room)."
     return 1
   fi
-  f="$DS_DIR/snapshots/$kind-$(date -u +%Y%m%dT%H%M%SZ).tar"
+  f="$DS_DIR/snapshots/$kind-$(date +%Y%m%dT%H%M%S%z).tar"
   # Called inside $( ), where set -e does not apply: every step checks itself.
   tar -C "$DS_DIR" -cf "$f.part" "${dirs[@]}" || { rm -f -- "$f.part"; warn "Copying the data failed."; return 1; }
   mv "$f.part" "$f" || return 1
   # Keep the newest $keep of this kind.
-  find "$DS_DIR/snapshots" -maxdepth 1 -name "$kind-*.tar" -printf '%f\n' | sort -r | tail -n +$((keep + 1)) |
+  find "$DS_DIR/snapshots" -maxdepth 1 -name "$kind-*.tar" -printf '%T@ %f\n' | sort -rn | cut -d' ' -f2- | tail -n +$((keep + 1)) |
     while IFS= read -r old; do rm -f -- "$DS_DIR/snapshots/$old"; done
   printf '%s' "$f"
 }
@@ -929,7 +929,7 @@ write_env() {
   chmod 700 "$DS_DIR" "$DS_DIR/state"
   [[ -n $LIVEKIT_KEYS ]] || LIVEKIT_KEYS="API$(random_alnum 12): $(random_alnum 48)"
   {
-    echo "# Written by distortion $SCRIPT_VERSION on $(date -u +%Y-%m-%dT%H:%M:%SZ). Mode 600: keep it private."
+    echo "# Written by distortion $SCRIPT_VERSION on $(date +%Y-%m-%dT%H:%M:%S%z). Mode 600: keep it private."
     echo "# After editing, run: distortion apply"
     echo "DISTORTION_TLS=$DISTORTION_TLS"
     echo "DISTORTION_AUTO_UPDATE=$DISTORTION_AUTO_UPDATE"
@@ -1576,7 +1576,7 @@ cmd_export_keys() {
   ((${#pass} >= 12)) || die "Use 12 characters or more."
   ask_secret "The same password again" ""
   [[ $REPLY == "$pass" ]] || die "The passwords differ."
-  out="/root/distortion-keys-$GATEWAY_DOMAIN-$(date -u +%Y%m%d).tar.enc"
+  out="/root/distortion-keys-$GATEWAY_DOMAIN-$(date +%Y%m%d).tar.enc"
   umask 077
   # secrets/: the server's keys; data/keyholder: the key holder's account and channel keys; .env: the settings.
   tar -C "$DS_DIR" -cf - secrets data/keyholder .env |
@@ -1732,7 +1732,7 @@ cmd_rollback() {
   lock_or_die
   [[ -f $DS_DIR/state/images.prev.env ]] || die "There is no earlier version to go back to."
   local snap
-  snap=$(find "$DS_DIR/snapshots" -maxdepth 1 -name 'pre-update-*.tar' -printf '%f\n' 2>/dev/null | sort -r | head -n1)
+  snap=$(find "$DS_DIR/snapshots" -maxdepth 1 -name 'pre-update-*.tar' -printf '%T@ %f\n' 2>/dev/null | sort -rn | cut -d' ' -f2- | head -n1)
   [[ -n $snap ]] || die "There is no copy of the data from before the last update."
   step "Go back to the version before the last update"
   say "  The data returns to $snap: anything written since that update is lost."
