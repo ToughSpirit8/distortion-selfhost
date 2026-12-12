@@ -20,7 +20,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-12"
+SCRIPT_VERSION="2026-12-12.2"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -1830,8 +1830,9 @@ apply_script_changes() {
 mirror_fetch() {
   local answer
   # An older binary takes an unknown word as "start", which would open its store a second time: ask only one that
-  # knows the command.
-  docker exec distortion-p2p grep -qa updates-check /usr/local/bin/distortion-p2p 2>/dev/null || return 1
+  # knows the command. The compiler does not keep the command's own name as plain text in the binary; the internal
+  # route the command calls is kept, and only a binary with the command has that route.
+  docker exec distortion-p2p grep -qa /internal/updates/pass /usr/local/bin/distortion-p2p 2>/dev/null || return 1
   answer=$(docker exec distortion-p2p /usr/local/bin/distortion-p2p updates-check 2>/dev/null) || return 1
   printf '%s' "$answer" | awk '
     { s = $0 }
