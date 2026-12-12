@@ -20,7 +20,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-11"
+SCRIPT_VERSION="2026-12-12"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -1346,6 +1346,9 @@ $binds
       P2p__InternalListen: 0.0.0.0:8091
       P2p__Dht__Mode: announce
       P2p__GatewayCardUrl: http://gateway:8083/internal/discovery/card
+      # Client mirror (Stable desktop releases spread peer to peer): current and previous release of each platform,
+      # about 0.4 GB today; older blobs are deleted on every pass.
+      P2p__Updates__MaxBytes: "1073741824"
       Network__TrustedProxies__0: 172.16.0.0/12
     volumes:
       - $DS_DIR/data/p2p:/data
@@ -1684,8 +1687,13 @@ do_backup() { # kind keep
 
 cmd_update() {
   require_installed
+  refresh_script "${DS_ARGS[@]}"
   lock_or_die
+  apply_script_changes
   do_update manual || die "The update failed and the server went back to the previous version. See: distortion status"
+  local mirror
+  if mirror=$(mirror_fetch); then ok "Client mirror: asked its peers for new clients now ($mirror)"
+  else warn "Client mirror: this p2p version cannot be asked to fetch now; it checks its peers every 5 minutes"; fi
 }
 
 cmd_check() {
@@ -1695,6 +1703,7 @@ cmd_check() {
 
 cmd_nightly() {
   require_installed
+  if [[ $DISTORTION_AUTO_UPDATE == true ]]; then refresh_script "${DS_ARGS[@]}"; fi
   lock_or_die
   history_log "nightly start"
   if livekit_busy && ! wait_idle 120; then
@@ -1702,7 +1711,11 @@ cmd_nightly() {
     return 0
   fi
   do_backup nightly 7
-  if [[ $DISTORTION_AUTO_UPDATE == true ]]; then do_update nightly || true; fi
+  if [[ $DISTORTION_AUTO_UPDATE == true ]]; then
+    apply_script_changes
+    do_update nightly || true
+    mirror_fetch >/dev/null || true
+  fi
   history_log "nightly done"
 }
 
@@ -1780,6 +1793,63 @@ cmd_self_update() {
   ok "Updated. Run 'distortion apply' to rewrite the configuration with it."
 }
 
+# refresh_script command...: before the nightly run and `distortion update`, take the newest script (a fix or a new
+# setting then reaches every server without anyone logging in) and run the same command with it. Only a different
+# script that passes `bash -n` replaces this one; any failure keeps this one and goes on. DISTORTION_SELF_UPDATE=false
+# in .env turns it off.
+refresh_script() {
+  [[ ${DISTORTION_SELF_UPDATE:-true} != false && ${DS_REEXEC:-0} != 1 ]] || return 0
+  local tmp ver
+  tmp=$(mktemp) || return 0
+  if ! curl -fsSL --max-time 60 "$SCRIPT_URL" -o "$tmp" 2>/dev/null || ! bash -n "$tmp" 2>/dev/null \
+    || cmp -s "$tmp" "$DS_BIN"; then
+    rm -f "$tmp"; return 0
+  fi
+  ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp" | cut -d'"' -f2)
+  if [[ -z $ver ]]; then rm -f "$tmp"; return 0; fi
+  install -m 0755 "$tmp" "$DS_BIN"
+  rm -f "$tmp"
+  history_log "script updated: $SCRIPT_VERSION -> $ver"
+  ok "The distortion script updated itself ($SCRIPT_VERSION -> $ver); continuing with the new one"
+  DS_REEXEC=1 exec "$DS_BIN" "$@"
+}
+
+# apply_script_changes: after refresh_script, the new script's configuration (compose file, timer) is written and
+# what changed is restarted, as `distortion apply` does; the caller holds the lock and has waited for no live call.
+apply_script_changes() {
+  [[ ${DS_REEXEC:-0} == 1 ]] || return 0
+  render_all
+  prepare_dirs
+  dc up -d --remove-orphans >/dev/null
+  install_timer >/dev/null 2>&1 || true
+  history_log "configuration rewritten by script $SCRIPT_VERSION"
+}
+
+# mirror_fetch: ask the p2p service to look for new desktop clients now (it also does every five minutes) and print
+# a one-line summary of what it holds. Fails on a p2p image older than this command.
+mirror_fetch() {
+  local answer
+  # An older binary takes an unknown word as "start", which would open its store a second time: ask only one that
+  # knows the command.
+  docker exec distortion-p2p grep -qa updates-check /usr/local/bin/distortion-p2p 2>/dev/null || return 1
+  answer=$(docker exec distortion-p2p /usr/local/bin/distortion-p2p updates-check 2>/dev/null) || return 1
+  printf '%s' "$answer" | awk '
+    { s = $0 }
+    END {
+      configured = (s ~ /"configured":true/) ? "release key built in" : "NO release key: mirroring is off"
+      line = configured
+      n = split("windows linux", p, " ")
+      for (i = 1; i <= n; i++) {
+        if (match(s, "\"" p[i] "\":\\{[^}]*\\}")) {
+          r = substr(s, RSTART, RLENGTH); c = r; sub(/.*"complete":/, "", c); sub(/[,}].*/, "", c); gsub(/"/, "", c)
+          line = line ", " p[i] " " (c == "null" ? "downloading" : c)
+        } else line = line ", " p[i] " none yet"
+      }
+      if (match(s, /"bytes":[0-9]+/)) line = line ", " int(substr(s, RSTART + 8, RLENGTH - 8) / 1048576) " MiB held"
+      print line
+    }'
+}
+
 # ================================================================ commands: status, uninstall
 
 # reach_checks: the call ports, tried through this server's own public address. That catches a closed local firewall
@@ -1852,6 +1922,9 @@ cmd_status() {
   fi
   say ""
   if curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1; then ok "Gateway ready"; else warn "Gateway not ready"; fi
+  local mirror
+  if mirror=$(mirror_fetch); then ok "Client mirror: $mirror    (page: https://$GATEWAY_DOMAIN/download)"
+  else warn "Client mirror: not answering (an older p2p image, or p2p is down)"; fi
   local code
   code=$(owner_code)
   if [[ -n $code ]]; then
@@ -2092,6 +2165,7 @@ EOF
 
 main() {
   if [[ ${1:-} == optimize ]]; then shift; cmd_optimize "$@"; return; fi
+  DS_ARGS=("$@")
   local cmd=install arg rest=()
   for arg in "$@"; do
     case $arg in

@@ -133,6 +133,7 @@ Your hosting provider's own firewall is outside the server, so the script handle
 
 Each night at the time you chose, the server:
 
+0. **Updates this script** when GitHub has a different version that passes a syntax check, then carries on with the new one and rewrites the configuration from it (as `distortion apply` would). New settings reach every server this way, without anyone logging in. Set `DISTORTION_SELF_UPDATE=false` in `/opt/distortion/.env` to turn it off. `distortion update` does the same.
 1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night.
 2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
 3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs) and p2p follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
@@ -140,6 +141,10 @@ Each night at the time you chose, the server:
 5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
 
 The server runs every image pinned by its digest, so nothing changes between updates. You can see the pins with `distortion status`.
+
+### The desktop client download
+
+Every server is also a download page and update source for the Distortion desktop app: `https://<your gateway>/download`. The p2p service keeps the current and previous Stable release of each platform (at most 1 GiB; about 0.4 GB today) and deletes older ones. New releases are pushed by the project's CI to a few servers and spread from server to server every few minutes. Only files signed by the project's release key are kept, so a server never needs or holds a secret. `distortion update` and the nightly run ask p2p to look for a new client at once; `distortion status` shows what it holds.
 
 ## Home servers and changing addresses
 
@@ -190,7 +195,7 @@ After installing, run these as root (`sudo`):
 | `distortion ipwatch` | Follow a change of the public address. A timer runs it when address watching is on |
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
 | `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
-| `distortion self-update` | Get the newest version of this script, then run `distortion apply` |
+| `distortion self-update` | Get the newest version of this script, then run `distortion apply` (the nightly run and `distortion update` do this on their own) |
 | `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name |
 
 If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again.
