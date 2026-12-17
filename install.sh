@@ -20,7 +20,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-17.1"
+SCRIPT_VERSION="2026-12-17.2"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -755,7 +755,7 @@ swarm_listens() {
 # firewall is outside the server: `distortion status` says when the port does not answer.
 open_swarm_port() {
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    if ufw status 2>/dev/null | grep -qE '^7881/tcp +ALLOW' && ! ufw status 2>/dev/null | grep -qE "^$SWARM_PORT/tcp +ALLOW"; then
+    if ufw status 2>/dev/null | grep -qE '^7881(/tcp)? +ALLOW' && ! ufw status 2>/dev/null | grep -qE "^$SWARM_PORT(/tcp)? +ALLOW"; then
       ufw allow "$SWARM_PORT/tcp" >/dev/null 2>&1 && history_log "ufw: opened TCP $SWARM_PORT (release swarm)"
     fi
     return 0
