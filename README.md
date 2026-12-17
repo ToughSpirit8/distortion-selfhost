@@ -118,6 +118,7 @@ Your hosting provider's own firewall is outside the server, so the script handle
 |---|---|---|
 | 80, 443 | TCP | HTTPS, certificates, and the relay over TLS |
 | 7881 | TCP | Voice when UDP is blocked |
+| 6881 | TCP | New desktop clients, passed between servers (optional: closed, the server only connects out) |
 | 3478 | UDP | Relay |
 | 50000–51000 | UDP | Voice and video |
 | 30000–40000 | UDP | Relay traffic |
