@@ -20,7 +20,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-17.2"
+SCRIPT_VERSION="2026-12-18.1"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -738,35 +738,50 @@ check_ports() {
   ok "The ports Distortion needs are free"
 }
 
-firewall_rules() { printf '%s\n' 80/tcp 443/tcp 7881/tcp "$SWARM_PORT/tcp" "$DISTORTION_TURN_UDP_PORT/udp" 50000:51000/udp 30000:40000/udp; }
+firewall_rules() { printf '%s\n' 80/tcp 443/tcp 7881/tcp "$SWARM_PORT/udp" "$DISTORTION_TURN_UDP_PORT/udp" 50000:51000/udp 30000:40000/udp; }
 # The same ports as protocol:port for the provider APIs and iptables.
-open_ports() { printf '%s\n' tcp:80 tcp:443 tcp:7881 "tcp:$SWARM_PORT" "udp:$DISTORTION_TURN_UDP_PORT" udp:50000-51000 udp:30000-40000; }
+open_ports() { printf '%s\n' tcp:80 tcp:443 tcp:7881 "udp:$SWARM_PORT" "udp:$DISTORTION_TURN_UDP_PORT" udp:50000-51000 udp:30000-40000; }
 PROVIDER=""
 
+# The release swarm (2026-12-18: iroh, which is QUIC over UDP; BitTorrent on TCP $SWARM_PORT before that). Servers and
+# desktop clients reach this one directly on UDP $SWARM_PORT where it is open, and always through the server's own
+# relay, which is behind the gateway's HTTPS name: nothing has to be opened for it to work, the port only makes it
+# faster.
 # swarm_listens: whether the p2p container may publish the swarm port: it already does, or nothing else on this
-# server holds it. Otherwise the server still takes part, by connecting out only.
+# server holds it. Otherwise the server is reached through its relay only.
 swarm_listens() {
-  if docker port distortion-p2p "$SWARM_PORT/tcp" 2>/dev/null | grep -q .; then return 0; fi
-  ! port_busy tcp "$SWARM_PORT"
+  if docker port distortion-p2p "$SWARM_PORT/udp" 2>/dev/null | grep -q .; then return 0; fi
+  ! port_busy udp "$SWARM_PORT"
 }
 
-# open_swarm_port: on a server installed before the swarm, open its port in the local firewall without asking, and
-# only where the owner already let this script open the call ports (the 7881 rule is there). A hosting provider's
-# firewall is outside the server: `distortion status` says when the port does not answer.
+# open_swarm_port: on a server installed before, open the swarm's port in the local firewall without asking, and only
+# where the owner already let this script open the call ports (the 7881 rule is there); the TCP rule of the
+# BitTorrent days goes. A hosting provider's firewall is outside the server.
 open_swarm_port() {
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    if ufw status 2>/dev/null | grep -qE '^7881(/tcp)? +ALLOW' && ! ufw status 2>/dev/null | grep -qE "^$SWARM_PORT(/tcp)? +ALLOW"; then
-      ufw allow "$SWARM_PORT/tcp" >/dev/null 2>&1 && history_log "ufw: opened TCP $SWARM_PORT (release swarm)"
+    if ufw status 2>/dev/null | grep -qE '^7881(/tcp)? +ALLOW'; then
+      if ufw status 2>/dev/null | grep -qE "^$SWARM_PORT/tcp +ALLOW"; then
+        ufw delete allow "$SWARM_PORT/tcp" >/dev/null 2>&1 && history_log "ufw: closed TCP $SWARM_PORT (no longer used)"
+      fi
+      if ! ufw status 2>/dev/null | grep -qE "^$SWARM_PORT(/udp)? +ALLOW"; then
+        ufw allow "$SWARM_PORT/udp" >/dev/null 2>&1 && history_log "ufw: opened UDP $SWARM_PORT (release swarm)"
+      fi
     fi
     return 0
   fi
   command -v iptables >/dev/null || return 0
   iptables -C INPUT -p tcp --dport 7881 -j ACCEPT 2>/dev/null || return 0
-  iptables -C INPUT -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null && return 0
-  iptables -I INPUT 1 -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null || return 0
+  local changed=0
+  if iptables -C INPUT -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null; then
+    iptables -D INPUT -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null && changed=1
+  fi
+  if ! iptables -C INPUT -p udp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null; then
+    iptables -I INPUT 1 -p udp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null && changed=1
+  fi
+  [[ $changed == 1 ]] || return 0
   if command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true
   elif [[ -d /etc/iptables ]]; then iptables-save >/etc/iptables/rules.v4 2>/dev/null || true; fi
-  history_log "iptables: opened TCP $SWARM_PORT (release swarm)"
+  history_log "iptables: UDP $SWARM_PORT opened, TCP $SWARM_PORT closed (release swarm)"
 }
 
 firewall() {
@@ -834,7 +849,7 @@ detect_provider() {
 }
 
 provider_firewall() {
-  local ports="TCP 80, 443, 7881, $SWARM_PORT and UDP $DISTORTION_TURN_UDP_PORT, 50000-51000, 30000-40000, from anywhere (0.0.0.0/0)"
+  local ports="TCP 80, 443, 7881 and UDP $DISTORTION_TURN_UDP_PORT, $SWARM_PORT, 50000-51000, 30000-40000, from anywhere (0.0.0.0/0)"
   case $PROVIDER in
     hetzner)
       say "  This is a Hetzner Cloud server."
@@ -859,7 +874,7 @@ provider_firewall() {
     aws) say "  ${B}This is an AWS EC2 server.${R} EC2 console → Instances → this instance → Security → its security group →"
          say "  Edit inbound rules → add $ports." ;;
     gcp) say "  ${B}This is a Google Cloud VM.${R} VPC network → Firewall → Create firewall rule: Ingress, all instances"
-         say "  (or this VM's network tag), source 0.0.0.0/0, tcp:80,443,7881,$SWARM_PORT and udp:$DISTORTION_TURN_UDP_PORT,50000-51000,30000-40000." ;;
+         say "  (or this VM's network tag), source 0.0.0.0/0, tcp:80,443,7881 and udp:$DISTORTION_TURN_UDP_PORT,$SWARM_PORT,50000-51000,30000-40000." ;;
     azure) say "  ${B}This is an Azure VM.${R} The VM → Networking → Network settings → Create port rule → Inbound:"
            say "  add $ports." ;;
     oracle) say "  ${B}This is an Oracle Cloud server.${R} Networking → Virtual cloud networks → this VCN → Security Lists"
@@ -1259,14 +1274,18 @@ render_compose() {
   fi
   # The gateway's port on each listed address: 127.0.0.1 for the bundled Caddy and LiveKit's webhook, plus any address a
   # reverse proxy in a container reaches (DISTORTION_GATEWAY_BIND, comma-separated).
-  # The release swarm: other servers connect inward when the port is free for it; else this one only connects out.
+  # The release swarm: this server's own relay, which the gateway hands /relay to, is always there; the UDP port is
+  # stated to others only when it is free to publish.
   local swarm_env="      P2p__Swarm__Listen: \"off\"" swarm_ports=""
   if swarm_listens; then
     swarm_env="      P2p__Swarm__Port: \"$SWARM_PORT\""
     swarm_ports="    ports:
-      - \"$SWARM_PORT:6881/tcp\"
+      - \"$SWARM_PORT:6881/udp\"
 "
   fi
+  swarm_env+="
+      P2p__Swarm__RelayListen: \"0.0.0.0:3340\"
+      P2p__Swarm__RelayUrl: https://$GATEWAY_DOMAIN"
   local binds="" address
   for address in ${DISTORTION_GATEWAY_BIND//,/ }; do
     valid_ipv4 "$address" || die "DISTORTION_GATEWAY_BIND: '$address' is not an IPv4 address."
@@ -1919,13 +1938,17 @@ PY
     if [[ $answer == ok ]]; then ok "UDP $DISTORTION_TURN_UDP_PORT answers STUN (voice can flow over UDP)"
     else warn "UDP $DISTORTION_TURN_UDP_PORT did not answer STUN: open UDP $DISTORTION_TURN_UDP_PORT, 50000-51000 and 30000-40000"; fi
   fi
-  # The release swarm: not needed for calls. Closed, this server still gets new desktop clients, only later and
-  # from fewer servers.
-  if docker port distortion-p2p "$SWARM_PORT/tcp" 2>/dev/null | grep -q .; then
-    if timeout 4 bash -c "exec 9<>/dev/tcp/$ip/$SWARM_PORT" 2>/dev/null; then ok "TCP $SWARM_PORT open (servers exchange new desktop clients here)"
-    else warn "TCP $SWARM_PORT did not answer: open it in this server's firewall and the provider's, so other servers can fetch new desktop clients here"; fi
-  else
-    say "  ${DIM}TCP $SWARM_PORT is not published (in use by something else, or an older configuration: run 'distortion apply'): new desktop clients are fetched by connecting out only.${R}"
+  # The release swarm: not needed for calls. Its relay goes through the gateway's HTTPS name (a plain request is
+  # answered 426: it wants a WebSocket); UDP $SWARM_PORT only makes transfers direct, and cannot be tried from here.
+  local relay
+  relay=$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "https://$GATEWAY_DOMAIN/relay" 2>/dev/null || true)
+  case $relay in
+    426) ok "The swarm's relay answers on https://$GATEWAY_DOMAIN/relay (servers and desktop clients pass new versions on through it)" ;;
+    404) say "  ${DIM}The swarm's relay is not there yet (an older gateway image: 'distortion update'). New desktop clients still arrive over HTTPS.${R}" ;;
+    *) warn "The swarm's relay did not answer on https://$GATEWAY_DOMAIN/relay ($relay). With your own proxy, let WebSocket upgrades through for /relay. New desktop clients still arrive over HTTPS." ;;
+  esac
+  if ! docker port distortion-p2p "$SWARM_PORT/udp" 2>/dev/null | grep -q .; then
+    say "  ${DIM}UDP $SWARM_PORT is not published (in use by something else, or an older configuration: run 'distortion apply'): transfers go through the relay.${R}"
   fi
   say "  ${DIM}From inside, a provider's firewall can stay unnoticed. To be sure, test a call from another network.${R}"
 }
