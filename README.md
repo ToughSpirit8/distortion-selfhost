@@ -186,18 +186,20 @@ Normally a screen share is real time: on a poor connection it freezes. A person 
 
 For this the server runs one more small service, the buffer. It keeps the last 1 to 10 minutes of each buffered share and deletes them when the share ends. Nothing else on a Distortion server stores what people share, so the installer asks before turning it on. Whoever runs the server can read a share's last minutes while they are there.
 
-Not every server can do it. The installer checks yours and offers the feature only if it passes. The answer it suggests is yes, and before you answer it shows how much disk or memory the buffer will take. An [unattended install](#unattended-install) (`--yes`) takes that yes with the defaults below, unless you set `BUFFER=off`. `sudo distortion buffer on` runs the same checks and asks the same questions on a server that is already installed.
+Not every server can do it. The installer checks yours and offers the feature only if it passes. The answer it suggests is yes, and before you answer it shows how much disk or memory the buffer will take. An [unattended install](#unattended-install) (`--yes`) takes that yes with the defaults below, unless you set `BUFFER=off`.
 
-The installer looks up the buffer's image first. While it can't be fetched, it says so in one line, offers nothing and installs the server without the feature. Nothing about the buffer ever stops an install, an update or a rollback.
+**A server that is already installed gets the feature by running the install command again.** It replaces the `distortion` command with the new script, writes that script's configuration and restarts what changed, and then makes the same offer if buffered streaming is off. It asks nothing else, changes no image and keeps every setting; where buffered streaming is already on, it leaves it alone. It refuses while a call is live unless you add `--now`. Running it twice is safe. `sudo distortion buffer on` runs the same checks and asks the same questions at any later time.
+
+The installer looks up the buffer's image first. While it can't be fetched, it says so in one line, offers nothing and installs the server without the feature. Nothing about the buffer ever stops an install, an update or a rollback: the buffer is started on its own, after everything else, and one that doesn't start is turned off again with a warning.
 
 **On disk** (the default) the server needs:
 - free disk space. The buffer gets at most half of what is free above a reserve: 2 GiB, the room chat files and the desktop client mirror may still fill, and room for the next data copy. On a fresh install that reserve is about 7.5 GiB, so a 10 GB disk doesn't qualify;
 - a real disk: not an SD card or eMMC (constant writing wears them out), and not a network or FUSE filesystem;
-- a disk that writes at least 20 MB/s. The installer measures it by writing 256 MB twice, never during a call;
-- 512 MB of available memory.
+- a disk that writes at least 20 MB/s. The installer measures it by writing 256 MiB twice, never during a call;
+- 512 MiB of available memory.
 
 **In memory** nothing is written to disk. The server needs:
-- spare memory. The buffer gets at most a quarter of it and always leaves 512 MB. A fresh install counts the total less 1 GiB; a running server counts what is available now;
+- spare memory. The buffer gets at most a quarter of it and always leaves 512 MiB. A fresh install counts the total less 1 GiB; a running server counts what is available now;
 - not to be an OpenVZ or LXC container;
 - the kernel's memory controller on, or no swap. A Raspberry Pi has it off by default: add `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot.
 
@@ -206,19 +208,19 @@ Both need cgroup v2, which every supported system has. A server that can't hold 
 **You choose how many buffered shares may run at once.** The installer suggests 2. From your number and the highest bitrate of one share (default 20 Mbit/s) it works out how far back viewers of each share can go, and prints that with the disk or memory it takes, for example:
 
 ```
-2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GB of disk.
+2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GiB of disk.
 ```
 
 It takes the longest of 10, 5, 2 and 1 minutes that fits the room your server has for the buffer. One second of a share takes its bitrate times 1.15, so:
 
 | Viewers can go back | 1 share at 20 Mbit/s | 2 shares at 20 Mbit/s |
 |---|---|---|
-| 1 minute | 165 MB | 330 MB |
-| 2 minutes | 330 MB | 659 MB |
-| 5 minutes | 823 MB | 1.6 GB |
-| 10 minutes | 1.6 GB | 3.2 GB |
+| 1 minute | 165 MiB | 330 MiB |
+| 2 minutes | 330 MiB | 659 MiB |
+| 5 minutes | 823 MiB | 1.6 GiB |
+| 10 minutes | 1.6 GiB | 3.2 GiB |
 
-In memory mode the service's own 128 MB come on top. If your server can't give 2 shares one minute each, the installer suggests the largest number it can, and says why. More shares at once mean less time to go back for each; a lower bitrate means more.
+Sizes are in MiB and GiB (1 GiB is 1024 MiB). In memory mode the service's own 128 MiB come on top. If your server can't give 2 shares one minute each, the installer suggests the largest number it can, and says why. More shares at once mean less time to go back for each; a lower bitrate means more.
 
 Before you confirm, the installer shows what your choice costs:
 - **Writing.** On disk, one share that runs all day at 20 Mbit/s writes up to 216 GB a day; 4 hours a day is 36 GB.
@@ -231,9 +233,9 @@ Before you confirm, the installer shows what your choice costs:
 | `distortion buffer off` | Turn it off and delete the buffer's container and everything it held |
 | `distortion buffer status` | The settings, and whether the service takes new shares |
 
-`on` and `off` restart the gateway, so they refuse while a call is live unless you add `--now`. The buffer has no port of its own: apps reach it through the gateway, and nothing new has to be opened in a firewall.
+`on` and `off` restart the gateway, so they refuse while a call is live unless you add `--now`. The disk's write test never runs during a call, so `on --now` during one can only offer memory mode. The buffer has no port of its own: apps reach it through the gateway, and nothing new has to be opened in a firewall.
 
-The buffer is updated with the rest of the server, but on its own terms: if its new image doesn't start, only the buffer goes back to its previous one, and the server's update stands. Each night the server checks again that the chosen size still fits; if it doesn't, it writes a line to the update history and leaves your setting alone. The service itself stops taking new shares when the room is gone.
+The buffer is updated with the rest of the server, but on its own terms: if its new image doesn't start, only the buffer goes back to its previous one, and the server's update stands. Each night the server checks again that the chosen size still fits: on disk, that it is no more than a new buffer would get; in memory, that 512 MiB stay available beside it, which is the service's own rule. If it doesn't fit, it writes a line to the update history and leaves your setting alone. The service itself stops taking new shares when the room is gone.
 
 ## Commands
 
@@ -255,7 +257,7 @@ After installing, run these as root (`sudo`):
 | `distortion self-update` | Get the newest version of this script, then run `distortion apply` (the nightly run and `distortion update` do this on their own) |
 | `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name |
 
-If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again.
+If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again. On a server that is fully installed, the install command brings it up to the newest script instead: it replaces the `distortion` command, writes the new configuration, restarts what changed and offers [buffered streaming](#buffered-streaming-optional) where it is off.
 
 ## Using your own reverse proxy
 
@@ -269,7 +271,7 @@ If the server already runs a web server on ports 80/443, choose "My own reverse 
 
 The relay route has to be a raw TCP (layer-4) route, not an HTTP route. In nginx that means a `stream` block with `ssl_preread`; in Caddy it means the layer4 module.
 
-With buffered streaming on, your proxy must also accept request bodies of 16 MB on the gateway name, because the pieces of a share are uploaded through it. In nginx that is `client_max_body_size 16m;`. Caddy and Traefik have no limit unless you set one. With a smaller limit, buffered shares start and then show gaps. `distortion buffer status` reminds you of this.
+With buffered streaming on, your proxy must also accept request bodies of 16 MiB on the gateway name, because the pieces of a share are uploaded through it. In nginx that is `client_max_body_size 16m;`. Caddy and Traefik have no limit unless you set one. With a smaller limit, buffered shares start and then show gaps. `distortion buffer status` reminds you of this.
 
 ## Unattended install
 
@@ -296,7 +298,7 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `BUFFER` | Buffered streaming: `disk`, `ram` or `off`. Without it, `--yes` turns the feature on where the server passes the checks, on disk if the disk passes and in memory otherwise, with the defaults below. `BUFFER=off` declines. A server that fails the checks, or can't fetch the buffer's image yet, installs without it |
 | `BUFFER_STREAMS` | Buffered shares at once, 1 to 64 (default 2, or the largest number that gets one minute each where 2 don't fit). A number you give that doesn't fit leaves the feature off |
 | `BUFFER_KBPS` | The highest bitrate of one buffered share in kbit/s, 500 to 40000 (default 20000) |
-| `BUFFER_MB` | The buffer's size in MiB (default: what the longest of 10, 5, 2 and 1 minutes back takes that fits). How far back viewers can go follows from it; it must hold at least one minute of each share |
+| `BUFFER_MB` | The buffer's size in MiB (default: what the longest of 10, 5, 2 and 1 minutes back takes that fits). How far back viewers can go follows from it; it must hold at least one minute of each share, and more than 10 minutes' worth is lowered to that |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |
