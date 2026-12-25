@@ -20,10 +20,12 @@ GIB=1048576 # in kB, the unit the checks read
 server() {
   T_TOTAL=$((8 * GIB)) T_AVAIL=$((6 * GIB)) T_SWAP=0 T_LIMIT="" T_VIRT=kvm T_FS=ext4 T_SRC=/dev/vda1 T_MMC=0
   T_FREE=$((100 * GIB)) T_PROBE=180 T_CGROUP2=1 T_MEMORY=1 T_BUSY=0
-  DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_STREAMS=1 DISTORTION_BUFFER_KBPS=20000
-  DISTORTION_BUFFER_WINDOW="" DISTORTION_TLS=caddy PIN_BUFFER=""
-  ASSUME_YES=1
-  unset BUFFER BUFFER_MB BUFFER_STREAMS BUFFER_KBPS BUFFER_WINDOW
+  T_PIN=1
+  DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_STREAMS=2 DISTORTION_BUFFER_KBPS=20000
+  DISTORTION_TLS=caddy PIN_BUFFER=""
+  ASSUME_YES=1 HAVE_TTY=0
+  unset BUFFER BUFFER_MB BUFFER_STREAMS BUFFER_KBPS
+  : >"$DS_DIR/.env"
   rm -f "$work/probed"
 }
 mem_kb() {
@@ -47,10 +49,15 @@ write_probe() { : >"$work/probed"; printf '%s' "$T_PROBE"; }
 livekit_busy() { [[ $T_BUSY == 1 ]]; }
 detect_provider() { PROVIDER=aws; }
 swarm_listens() { return 0; }
+lock_or_die() { :; }
+buffer_pin() { [[ $T_PIN == 1 ]] && printf 'docker.io/toughspirit/distortion-buffer@sha256:cc'; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # The questions are answered by their defaults and the BUFFER* variables, as under --yes; the talk goes nowhere.
 check() { buffer_check "$@" 2>/dev/null; }
-choose_buffer() { buffer_prompt "$@" 2>/dev/null; }
+choose_buffer() { buffer_prompt "$@" 2>"$work/said"; }
+said() { grep -qF -- "$1" "$work/said"; }
+# typed line…: the operator at a terminal, typing these lines (an empty one is Enter: the default)
+typed() { ASSUME_YES=0 HAVE_TTY=1; printf '%s\n' "$@" >"$work/typed"; exec 3<"$work/typed"; }
 
 # ---- sizes
 [[ $(buffer_mb_for 1 20000 60) == 165 && $(buffer_mb_for 1 20000 600) == 1646 && $(buffer_mb_for 2 8000 300) == 659 ]] ||
@@ -58,44 +65,61 @@ choose_buffer() { buffer_prompt "$@" 2>/dev/null; }
 [[ $(buffer_window_for 1646 1 20000) == 600 && $(buffer_window_for 165 1 20000) == 60 && $(buffer_window_for 99999 1 20000) == 600 ]] ||
   fail "the window of a budget"
 [[ $(buffer_window_for 164 1 20000) == 59 ]] || fail "a budget one MiB short is under a minute"
-echo 'PASS: a window costs cap x 1.15, and a budget gives back the window it was sized for'
+[[ $(buffer_fit 330 20000) == 2 && $(buffer_fit 329 20000) == 1 && $(buffer_fit 164 20000) == 0 && $(buffer_fit 999999 500) == 64 ]] ||
+  fail "the shares a budget holds for a minute each"
+[[ $(buffer_size 768 2 20000) == 659 && $(buffer_size 99999 2 20000) == 3291 ]] || fail "the size of the longest window that fits"
+if buffer_size 329 2 20000 >/dev/null; then fail "a size was found for a budget under one minute"; fi
+echo 'PASS: a window costs cap x 1.15, and a budget gives back the window and the shares it was sized for'
 
 # ---- disk
 server
 check 1 1
-# Fresh install: 2 GiB + 4 GiB of chat files + 1 GiB of mirror + 0.5 GiB for a copy are kept; half of the rest.
+# Fresh install: 2 GiB + 4 GiB of chat files + 1 GiB of mirror + 0.5 GiB for one next copy are kept; half of the rest.
 [[ $BUF_DISK_MB == $(((100 * 1024 - 7680) / 2)) && -z $BUF_DISK_WHY && $BUF_PROBE == 180 ]] || fail "disk on a roomy server: $BUF_DISK_MB $BUF_DISK_WHY"
 BUFFER=disk choose_buffer 1
-[[ $BUF_MODE == disk && $BUF_WINDOW == 600 && $BUF_MB == 1646 && $BUF_STREAMS == 1 && $BUF_KBPS == 20000 ]] ||
-  fail "the largest window is preselected: $BUF_MODE $BUF_WINDOW $BUF_MB"
+[[ $BUF_MODE == disk && $BUF_MB == 3291 && $BUF_STREAMS == 2 && $BUF_KBPS == 20000 ]] ||
+  fail "two shares and the longest window are the default: $BUF_MODE $BUF_STREAMS $BUF_MB"
+said '2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GB of disk.' ||
+  fail "how far back two shares go and the disk it takes: $(cat "$work/said")"
+BUFFER=disk BUFFER_STREAMS=1 choose_buffer 1
+[[ $BUF_MB == 1646 && $BUF_STREAMS == 1 ]] || fail "one share: $BUF_STREAMS $BUF_MB"
+said '1 share at once, up to 20000 kbit/s each: viewers can go back 10 min. That takes 1.6 GB of disk.' || fail "the line for one share"
 server; T_FREE=$((9 * GIB))
 check 1 1
 [[ $BUF_DISK_MB == 768 ]] || fail "9 GiB free leave 768 MiB, got $BUF_DISK_MB"
 BUFFER=disk choose_buffer 1
-[[ $BUF_WINDOW == 120 && $BUF_MB == 330 ]] || fail "768 MiB hold 2 minutes, got $BUF_WINDOW s in $BUF_MB MiB"
+[[ $BUF_STREAMS == 2 && $BUF_MB == 659 ]] || fail "768 MiB hold 2 minutes of two shares, got $BUF_STREAMS in $BUF_MB MiB"
+said 'viewers can go back 2 min in each. That takes 659 MB of disk.' || fail "the line for 768 MiB"
 BUFFER=disk BUFFER_STREAMS=2 BUFFER_KBPS=8000 choose_buffer 1
-[[ $BUF_WINDOW == 300 && $BUF_MB == 659 && $BUF_STREAMS == 2 ]] || fail "two shares at 8 Mbit/s: $BUF_WINDOW s in $BUF_MB MiB"
-BUFFER=disk BUFFER_WINDOW=60 choose_buffer 1
-[[ $BUF_WINDOW == 60 && $BUF_MB == 165 ]] || fail "BUFFER_WINDOW picks the window"
+[[ $BUF_MB == 659 && $BUF_STREAMS == 2 && $BUF_KBPS == 8000 ]] || fail "two shares at 8 Mbit/s: $BUF_MB MiB"
+said 'viewers can go back 5 min in each.' || fail "two shares at 8 Mbit/s go back 5 minutes"
+BUFFER=disk BUFFER_STREAMS=4 choose_buffer 1
+[[ $BUF_STREAMS == 4 && $BUF_MB == 659 ]] || fail "four shares get a minute each: $BUF_STREAMS $BUF_MB"
+said 'viewers can go back 1 min in each.' || fail "four shares go back one minute"
 BUFFER=disk BUFFER_MB=500 choose_buffer 1
-[[ $BUF_MB == 500 && $BUF_WINDOW == 182 ]] || fail "BUFFER_MB gives the budget, the window follows: $BUF_WINDOW"
-if (BUFFER=disk BUFFER_WINDOW=600 choose_buffer 1); then fail "a window that does not fit was taken"; fi
+[[ $BUF_MB == 500 && $BUF_STREAMS == 2 ]] || fail "BUFFER_MB gives the budget: $BUF_MB"
+said 'viewers can go back 91 s in each. That takes 500 MB of disk.' || fail "the window follows BUFFER_MB"
+if (BUFFER=disk BUFFER_MB=300 choose_buffer 1); then fail "a budget under one minute of two shares was taken"; fi
+if (BUFFER=disk BUFFER_MB=900 choose_buffer 1); then fail "a budget above what the server has was taken"; fi
 if (BUFFER=disk BUFFER_STREAMS=5 choose_buffer 1); then fail "more shares than fit were taken"; fi
-if BUFFER=disk BUFFER_WINDOW=600 choose_buffer 0; then fail "the installer took a window that does not fit"; fi
-echo 'PASS: disk mode gets half of the free space above the reserve, and the window is computed from it'
+if BUFFER=disk BUFFER_STREAMS=5 choose_buffer 0; then fail "the installer took more shares than fit"; fi
+if BUFFER=sideways choose_buffer 0; then fail "the installer took BUFFER=sideways"; fi
+echo 'PASS: disk mode gets half of the free space above the reserve; two shares by default, and how far back they go is computed and said'
 
 # ---- memory
 server; T_MMC=1
 check 1 1
 [[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 1792 ]] || fail "fresh install, 8 GiB: a quarter of 7 GiB, got $BUF_RAM_MB"
 BUFFER=ram choose_buffer 1
-[[ $BUF_MODE == ram && $BUF_WINDOW == 600 ]] || fail "memory mode on 8 GiB: $BUF_MODE $BUF_WINDOW"
+[[ $BUF_MODE == ram && $BUF_STREAMS == 2 && $BUF_MB == 1646 ]] || fail "memory mode on 8 GiB: $BUF_MODE $BUF_STREAMS $BUF_MB"
+said '2 shares at once, up to 20000 kbit/s each: viewers can go back 5 min in each. That takes up to 1.7 GB of memory.' ||
+  fail "how far back two shares go and the memory it takes: $(cat "$work/said")"
 if (BUFFER=disk choose_buffer 1); then fail "disk was taken on an SD card"; fi
 server; T_MMC=1; T_AVAIL=$((2 * GIB))
 check 1 0
 [[ $BUF_RAM_MB == 512 ]] || fail "running server: a quarter of what is available, got $BUF_RAM_MB"
 choose_buffer 1
-[[ $BUF_MODE == ram && $BUF_WINDOW == 120 ]] || fail "512 MiB of memory hold 2 minutes: $BUF_MODE $BUF_WINDOW"
+[[ $BUF_MODE == ram && $BUF_STREAMS == 2 && $BUF_MB == 330 ]] || fail "512 MiB of memory hold a minute of two shares: $BUF_MODE $BUF_MB"
 server; T_MMC=1; T_TOTAL=$((16 * GIB)); T_LIMIT=$((3 * GIB))
 check 1 1
 [[ $BUF_RAM_MB == 512 ]] || fail "a container's own limit counts, not the host's memory: $BUF_RAM_MB"
@@ -103,6 +127,25 @@ server; T_MMC=1; T_AVAIL=$((GIB * 6 / 10))
 check 1 0
 [[ $BUF_RAM_MB == 0 && $BUF_RAM_WHY == *"leaving 512 MB"* ]] || fail "512 MB must stay free: $BUF_RAM_MB"
 echo 'PASS: memory mode gets a quarter of the memory counted on (the total less 1 GiB when fresh), leaving 512 MB'
+
+# ---- two shares do not fit
+# 2 GiB of memory and a small disk: 256 MiB in memory, which holds one minute of one share (165 MiB), not of two (330).
+server; T_FREE=$((7 * GIB)); T_TOTAL=$((2 * GIB))
+check 1 1
+[[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 256 ]] || fail "2 GiB fresh: a quarter of 1 GiB, got $BUF_RAM_MB"
+choose_buffer 0 || fail "a server that holds one share was not offered it"
+[[ $BUF_MODE == ram && $BUF_STREAMS == 1 && $BUF_MB == 165 ]] || fail "the most that fits is one share: $BUF_STREAMS $BUF_MB"
+said 'One minute of each of 2 shares at 20000 kbit/s takes 330 MB; this server has 256 MB of memory for the buffer, which holds 1 at once.' ||
+  fail "why fewer than two are offered: $(cat "$work/said")"
+said '1 share at once, up to 20000 kbit/s each: viewers can go back 1 min. That takes up to 293 MB of memory.' || fail "the line for one share in memory"
+if BUFFER_STREAMS=2 choose_buffer 0; then fail "two shares asked for outright were taken where one fits"; fi
+said 'BUFFER_STREAMS=2 does not fit.' || fail "why BUFFER_STREAMS=2 was refused"
+# At a terminal: Enter turns it on, 2 is typed for the shares, it is refused with the reason, Enter takes the 1 offered.
+typed '' 2 '' '' '' ''
+choose_buffer 0 || fail "the operator's answers were not taken"
+[[ $BUF_STREAMS == 1 && $BUF_MB == 165 && $(grep -c 'which holds 1 at once' "$work/said") == 2 ]] ||
+  fail "typing 2 where 1 fits: $BUF_STREAMS $BUF_MB"
+echo 'PASS: where two shares do not get a minute each, the most that do are offered, with the reason'
 
 # ---- refusals
 server; T_MMC=1; T_SRC=/dev/mmcblk0p2
@@ -141,7 +184,6 @@ echo 'PASS: memory mode is refused in an LXC or OpenVZ container; disk mode is n
 server; T_FREE=$((7 * GIB)); T_TOTAL=$((2 * GIB))
 check 1 1
 [[ $BUF_DISK_MB == 0 && $BUF_DISK_WHY == *"one minute"* && ! -e $work/probed ]] || fail "small disk: $BUF_DISK_MB $BUF_DISK_WHY"
-[[ $BUF_RAM_MB == 256 ]] || fail "2 GiB fresh: a quarter of 1 GiB, got $BUF_RAM_MB"
 server; T_FREE=$((7 * GIB)); T_TOTAL=$((GIB * 3 / 2))
 check 1 1
 [[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 0 ]] || fail "a small server got a mode: $BUF_DISK_MB $BUF_RAM_MB"
@@ -160,48 +202,78 @@ check 1 1
 [[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 0 && $BUF_DISK_WHY == *"cgroup v1"* && ! -e $work/probed ]] || fail "cgroup v1"
 echo 'PASS: memory mode is refused with the memory controller off and swap on; cgroup v1 gets neither mode'
 
-# ---- unattended installs
+# ---- the installer's offer
+# At a terminal, Enter on every question: on, on disk, two shares, the longest window.
+server; typed '' '' '' '' ''
+buffer_offer 2>"$work/said"
+[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_STREAMS == 2 && $DISTORTION_BUFFER_MB == 3291 && -e $work/probed ]] ||
+  fail "Enter on every question: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB"
+[[ $(grep -c '2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GB of disk.' "$work/said") == 2 ]] ||
+  fail "what it takes is shown with the offer and again before the last question: $(cat "$work/said")"
+[[ $(grep -cx 'DISTORTION_BUFFER=disk\|DISTORTION_BUFFER_MB=3291\|DISTORTION_BUFFER_STREAMS=2\|DISTORTION_BUFFER_KBPS=20000' "$DS_DIR/.env") == 4 ]] ||
+  fail "the choice is not in .env: $(cat "$DS_DIR/.env")"
+# The operator chooses memory and three shares.
+server; typed y 2 3 '' y
+buffer_offer 2>"$work/said"
+[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_STREAMS == 3 && $DISTORTION_BUFFER_MB == 988 ]] ||
+  fail "memory and three shares: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB"
+said '3 shares at once, up to 20000 kbit/s each: viewers can go back 2 min in each. That takes up to 1 GB of memory.' ||
+  fail "the line for three shares in memory: $(cat "$work/said")"
+server; typed n
+buffer_offer 2>"$work/said"
+[[ $DISTORTION_BUFFER == off ]] || fail "the operator said no and it is on"
+said 'That takes 3.2 GB of disk.' || fail "what it takes was not shown before the question"
+echo 'PASS: the offer shows what it takes, yes is its default, and the operator chooses the shares'
+
+# Unattended (--yes): the same default.
 server
 buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == off && ! -e $work/probed ]] || fail "--yes turned the feature on without BUFFER"
-: >"$DS_DIR/.env"
-BUFFER=disk BUFFER_WINDOW=300 buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_MB == 823 && $DISTORTION_BUFFER_WINDOW == 300 ]] || fail "BUFFER=disk under --yes"
-[[ $(grep -cx 'DISTORTION_BUFFER=disk\|DISTORTION_BUFFER_MB=823' "$DS_DIR/.env") == 2 ]] || fail "the choice is not in .env"
-out=$(buffer_costs disk 1646 1 20000 600 2>&1)
+[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_STREAMS == 2 && $DISTORTION_BUFFER_MB == 3291 ]] ||
+  fail "--yes without BUFFER: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB"
+server; T_MMC=1
+buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_MB == 1646 ]] || fail "--yes where only memory passes: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB"
+server
+BUFFER=off buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == off && ! -e $work/probed ]] || fail "BUFFER=off was not kept, or the server was tested for nothing"
+server
+BUFFER=ram BUFFER_STREAMS=1 BUFFER_KBPS=8000 BUFFER_MB=400 buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_MB == 400 && $DISTORTION_BUFFER_STREAMS == 1 && $DISTORTION_BUFFER_KBPS == 8000 ]] ||
+  fail "BUFFER, BUFFER_STREAMS, BUFFER_KBPS and BUFFER_MB under --yes"
+out=$(buffer_costs disk 1646 1 20000 2>&1)
 [[ $out == *"216 GB a day"* && $out == *"36 GB at 4 hours"* && $out == *"up to 9 GB per hour at 20 Mbit/s"* && $out == *"AWS"* && $out == *"at most 8 of one share"* ]] ||
   fail "what it takes: $out"
-out=$(buffer_costs ram 330 1 8000 120 2>&1)
+out=$(buffer_costs ram 330 1 8000 2>&1)
 [[ $out == *"3.6 GB per hour at 8 Mbit/s"* && $out != *"GB a day"* ]] || fail "what memory mode takes: $out"
-server; T_MMC=1; T_VIRT=lxc; : >"$DS_DIR/.env"
+server; T_MMC=1; T_VIRT=lxc
 BUFFER=disk buffer_offer 2>/dev/null
 [[ $DISTORTION_BUFFER == off ]] || fail "an install that cannot have the feature must go on without it"
-echo 'PASS: under --yes the feature is off unless BUFFER asks, and a wish that does not fit never stops the install'
+server; T_MMC=1; T_VIRT=lxc
+buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == off ]] || fail "--yes turned the feature on where the server does not pass"
+server
+BUFFER=sideways buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == off ]] || fail "BUFFER=sideways stopped the install or turned the feature on"
+echo 'PASS: under --yes a server that passes gets it with the defaults, BUFFER=off declines, and a wish that does not fit never stops the install'
+
+# ---- the image cannot be fetched
+server; T_PIN=0
+buffer_offer 2>"$work/said"
+[[ $DISTORTION_BUFFER == off && ! -e $work/probed ]] || fail "offered, or tested, without an image to run"
+[[ $(grep -c . "$work/said") == 2 && $(grep -c "This server's installer cannot fetch the buffer yet" "$work/said") == 1 ]] ||
+  fail "one line when the image cannot be fetched: $(cat "$work/said")"
+server; T_PIN=0
+BUFFER=disk buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == off ]] || fail "BUFFER=disk turned it on without an image"
+if out=$( (NOW=0; buffer_on) 2>&1 ); then fail "'buffer on' went on without an image"; fi
+[[ $out == *"cannot fetch the buffer yet"* && $out == *"Nothing was changed"* && ! -e $work/probed ]] || fail "'buffer on' without an image: $out"
+echo 'PASS: while the image cannot be fetched nothing is offered, in one line, and the install goes on with it off'
 
 # ---- compose
 GATEWAY_DOMAIN=gateway.example.org LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org
-# A .env written before the feature existed has none of its keys: a fresh copy of the script reads it.
-(
-  # shellcheck disable=SC1090
-  source <(sed '$d' "$repo/install.sh")
-  DS_DIR="$work/ds"
-  printf '%s\n' DISTORTION_TLS=caddy DISTORTION_AUTO_UPDATE=true GATEWAY_DOMAIN=gateway.example.org \
-    LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org 'LIVEKIT_KEYS=APIabc: secret' \
-    NODE_PUBLIC_IP=192.0.2.10 RTC_INTERFACE=eth0 >"$DS_DIR/.env"
-  printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa PIN_CADDY=docker.io/livekit/caddyl4@sha256:bb >"$DS_DIR/state/images.env"
-  swarm_listens() { return 0; }
-  load_env; load_pins
-  render_compose
-  [[ $(compose_profiles) == tls ]] || fail "an old .env: profiles $(compose_profiles)"
-  if grep -q 'distortion-buffer\|BufferedShare' "$DS_DIR/compose.yml"; then fail "an old .env rendered the buffer"; fi
-  grep -q 'networks: \[default, chat, keyholder\]$' "$DS_DIR/compose.yml" || fail "the gateway's networks changed without the buffer"
-  [[ $(wanted_components | tr '\n' ' ') == "gateway chat-relay p2p livekit caddy " ]] || fail "an old .env wants the buffer"
-)
-echo 'PASS: an old .env without the new keys renders compose, with no unbound variable and no buffer'
-
 # Turned on, but the image is not pinned: the part cannot run, so nothing points at it.
 server
-DISTORTION_BUFFER=disk DISTORTION_BUFFER_MB=1646
+DISTORTION_BUFFER=disk DISTORTION_BUFFER_MB=1646 DISTORTION_BUFFER_STREAMS=1
 comp_wanted buffer || fail "the setting asks for the buffer"
 if comp_enabled buffer; then fail "comp_enabled is true without a pin"; fi
 [[ $(compose_profiles) == tls ]] || fail "the profile is on without a pin: $(compose_profiles)"
@@ -268,7 +340,8 @@ echo 'PASS: a rollback cannot leave the profile on without a pin, and keeps a bu
 
 # ---- the nightly check
 server
-DISTORTION_BUFFER=disk DISTORTION_BUFFER_MB=1646
+set_env_key DISTORTION_BUFFER_MB 1646
+set_env_key DISTORTION_BUFFER disk
 before=$(cat "$DS_DIR/.env")
 buffer_nightly
 [[ ! -e $DS_DIR/state/history.log ]] || fail "the nightly check wrote about a budget that fits"

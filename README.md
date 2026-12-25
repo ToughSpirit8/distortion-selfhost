@@ -184,9 +184,11 @@ Also part of every install:
 
 Normally a screen share is real time: on a poor connection it freezes. A person can instead share as **Buffered**. Viewers then see the screen about 10 seconds late, it doesn't freeze, and they can pause and go back a few minutes. Voice is not delayed. The app tells the person sharing about the delay when they pick it.
 
-For this the server runs one more small service, the buffer. It keeps the last 1 to 10 minutes of each buffered share and deletes them when the share ends. Nothing else on a Distortion server stores what people share, so the feature is off unless you turn it on. Whoever runs the server can read a share's last minutes while they are there.
+For this the server runs one more small service, the buffer. It keeps the last 1 to 10 minutes of each buffered share and deletes them when the share ends. Nothing else on a Distortion server stores what people share, so the installer asks before turning it on. Whoever runs the server can read a share's last minutes while they are there.
 
-Not every server can do it. The installer checks yours and offers the feature only if it passes; `sudo distortion buffer on` runs the same checks on a server that is already installed.
+Not every server can do it. The installer checks yours and offers the feature only if it passes. The answer it suggests is yes, and before you answer it shows how much disk or memory the buffer will take. An [unattended install](#unattended-install) (`--yes`) takes that yes with the defaults below, unless you set `BUFFER=off`. `sudo distortion buffer on` runs the same checks and asks the same questions on a server that is already installed.
+
+The installer looks up the buffer's image first. While it can't be fetched, it says so in one line, offers nothing and installs the server without the feature. Nothing about the buffer ever stops an install, an update or a rollback.
 
 **On disk** (the default) the server needs:
 - free disk space. The buffer gets at most half of what is free above a reserve: 2 GiB, the room chat files and the desktop client mirror may still fill, and room for the next data copy. On a fresh install that reserve is about 7.5 GiB, so a 10 GB disk doesn't qualify;
@@ -201,17 +203,25 @@ Not every server can do it. The installer checks yours and offers the feature on
 
 Both need cgroup v2, which every supported system has. A server that can't hold one minute of one share either way doesn't support the feature, and its users aren't offered Buffered.
 
-You choose how many buffered shares may run at once (default 1), the highest bitrate of one share (default 20 Mbit/s) and how far back viewers can go. The largest window that fits is preselected:
+**You choose how many buffered shares may run at once.** The installer suggests 2. From your number and the highest bitrate of one share (default 20 Mbit/s) it works out how far back viewers of each share can go, and prints that with the disk or memory it takes, for example:
 
-| Window | Space for one share at 20 Mbit/s |
-|---|---|
-| 1 minute | 165 MB |
-| 2 minutes | 330 MB |
-| 5 minutes | 823 MB |
-| 10 minutes | 1.6 GB |
+```
+2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GB of disk.
+```
+
+It takes the longest of 10, 5, 2 and 1 minutes that fits the room your server has for the buffer. One second of a share takes its bitrate times 1.15, so:
+
+| Viewers can go back | 1 share at 20 Mbit/s | 2 shares at 20 Mbit/s |
+|---|---|---|
+| 1 minute | 165 MB | 330 MB |
+| 2 minutes | 330 MB | 659 MB |
+| 5 minutes | 823 MB | 1.6 GB |
+| 10 minutes | 1.6 GB | 3.2 GB |
+
+In memory mode the service's own 128 MB come on top. If your server can't give 2 shares one minute each, the installer suggests the largest number it can, and says why. More shares at once mean less time to go back for each; a lower bitrate means more.
 
 Before you confirm, the installer shows what your choice costs:
-- **Writing.** On disk, a share that runs all day at 20 Mbit/s writes up to 216 GB a day; 4 hours a day is 36 GB.
+- **Writing.** On disk, one share that runs all day at 20 Mbit/s writes up to 216 GB a day; 4 hours a day is 36 GB.
 - **Traffic.** Each viewer downloads up to 9 GB per hour at 20 Mbit/s. On AWS, Google Cloud, Azure and Oracle Cloud outgoing traffic is billed, and the installer says so.
 - **Viewers.** At most 4 per CPU core watch one share, and never more than 12.
 
@@ -283,11 +293,10 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `TURN_UDP_PORT` | The relay's UDP port, default 3478. Use another where something else owns 3478 (e.g. a NetBird host) |
 | `GATEWAY_BIND` | Extra addresses the gateway's port 8082 is published on, comma-separated (127.0.0.1 is always included), e.g. a Docker bridge address your reverse proxy container reaches |
 | `TUNE`, `BASELINE` | `no`/`yes`: apply the call settings (default yes) and the full server baseline (default no) |
-| `BUFFER` | Buffered streaming: `off` (default under `--yes`), `disk` or `ram`. A server that fails the checks installs without it |
-| `BUFFER_STREAMS` | Buffered shares at once, 1 to 64 (default 1) |
+| `BUFFER` | Buffered streaming: `disk`, `ram` or `off`. Without it, `--yes` turns the feature on where the server passes the checks, on disk if the disk passes and in memory otherwise, with the defaults below. `BUFFER=off` declines. A server that fails the checks, or can't fetch the buffer's image yet, installs without it |
+| `BUFFER_STREAMS` | Buffered shares at once, 1 to 64 (default 2, or the largest number that gets one minute each where 2 don't fit). A number you give that doesn't fit leaves the feature off |
 | `BUFFER_KBPS` | The highest bitrate of one buffered share in kbit/s, 500 to 40000 (default 20000) |
-| `BUFFER_WINDOW` | How far back viewers can go, in seconds: `60`, `120`, `300` or `600` (default: the largest that fits) |
-| `BUFFER_MB` | Instead of `BUFFER_WINDOW`: the buffer's size in MiB; the window follows from it |
+| `BUFFER_MB` | The buffer's size in MiB (default: what the longest of 10, 5, 2 and 1 minutes back takes that fits). How far back viewers can go follows from it; it must hold at least one minute of each share |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |

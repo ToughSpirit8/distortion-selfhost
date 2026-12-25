@@ -22,7 +22,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-25.1"
+SCRIPT_VERSION="2026-12-25.2"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -171,10 +171,9 @@ ACME_EMAIL="${ACME_EMAIL:-}" LIVEKIT_KEYS="" NODE_PUBLIC_IP="${NODE_PUBLIC_IP:-}
 BEHIND_NAT=0
 DOMAIN_KIND="" DUCKDNS_SUB="" DUCKDNS_TOK="" CLOUDFLARE_TOKEN=""
 DISTORTION_IP_WATCH=off DISTORTION_DUCKDNS_NAME="" DISTORTION_DUCKDNS_TOKEN="" DISTORTION_CLOUDFLARE_TOKEN=""
-# Buffered streaming: off, disk or ram; the budget in MiB, shares at once, the bitrate cap of one share in kbit/s and
-# the window in seconds. A .env from before the feature has none of these keys and reads as off.
-DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_STREAMS=1 DISTORTION_BUFFER_KBPS=20000
-DISTORTION_BUFFER_WINDOW=""
+# Buffered streaming: off, disk or ram; the budget in MiB, shares at once and the bitrate cap of one share in kbit/s.
+# How far back viewers can go follows from the three.
+DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_STREAMS=2 DISTORTION_BUFFER_KBPS=20000
 
 # load_kv file: KEY=VALUE lines into variables, only the names this script writes. Values are never evaluated.
 load_kv() {
@@ -1047,7 +1046,6 @@ write_env() {
     echo "DISTORTION_BUFFER_MB=$DISTORTION_BUFFER_MB"
     echo "DISTORTION_BUFFER_STREAMS=$DISTORTION_BUFFER_STREAMS"
     echo "DISTORTION_BUFFER_KBPS=$DISTORTION_BUFFER_KBPS"
-    echo "DISTORTION_BUFFER_WINDOW=$DISTORTION_BUFFER_WINDOW"
   } >"$DS_DIR/.env.new"
   chmod 600 "$DS_DIR/.env.new"
   mv "$DS_DIR/.env.new" "$DS_DIR/.env"
@@ -1587,9 +1585,9 @@ BUFFER_MIRROR_KB=1048576  # the client mirror's budget (P2p__Updates__MaxBytes)
 # Where the checks read; the tests point them elsewhere.
 BUFFER_MEMINFO=/proc/meminfo
 BUFFER_CGROUP=/sys/fs/cgroup
-# What buffer_check found (see there) and what buffer_prompt settled on.
+# What buffer_check found (see there) and what buffer_plan settled on.
 BUF_FACTS=() BUF_DISK_MB=0 BUF_DISK_WHY="" BUF_RAM_MB=0 BUF_RAM_WHY="" BUF_HINT="" BUF_PROBE=""
-BUF_MODE="" BUF_MB="" BUF_STREAMS="" BUF_KBPS="" BUF_WINDOW=""
+BUF_MODE="" BUF_MB="" BUF_STREAMS="" BUF_KBPS="" BUF_WHY=""
 
 # buffer_mb_for streams kbps seconds -> the MiB that holds it (kbit/s x 125 bytes x 1.15 = 143.75 bytes a second)
 buffer_mb_for() { printf '%s' $((($1 * $2 * $3 * 14375 / 100 + 1048575) / 1048576)); }
@@ -1598,6 +1596,22 @@ buffer_window_for() {
   local w=$(($1 * 1048576 * 100 / ($2 * $3 * 14375)))
   if ((w > 600)); then w=600; fi
   printf '%s' "$w"
+}
+# buffer_fit MiB kbps -> the most shares at once that get one minute each in that budget, 64 at most
+buffer_fit() {
+  local n=$(($1 * 1048576 * 100 / ($2 * 60 * 14375)))
+  if ((n > 64)); then n=64; fi
+  printf '%s' "$n"
+}
+# buffer_size MiB streams kbps -> the MiB of the longest window (10, 5, 2 or 1 minutes) that fits in that budget;
+# fails when one minute does not
+buffer_size() {
+  local w mb
+  for w in 600 300 120 60; do
+    mb=$(buffer_mb_for "$2" "$3" "$w")
+    if ((mb <= $1)); then printf '%s' "$mb"; return 0; fi
+  done
+  return 1
 }
 # tenths n -> 21.6, or 9 when the tenth is zero (n is the value times ten)
 tenths() { if (($1 % 10 == 0)); then printf '%s' $(($1 / 10)); else printf '%s.%s' $(($1 / 10)) $(($1 % 10)); fi; }
@@ -1610,6 +1624,17 @@ buffer_viewers() {
   n=$(($(cpu_count) * 4))
   if ((n > 12)); then n=12; fi
   printf '%s' "$n"
+}
+# buffer_pin -> the digest the buffer's tag points at now. Fails, silently, while the image cannot be fetched (it is
+# not published yet, or the registry does not answer).
+buffer_pin() { target_pin buffer 2>/dev/null; }
+# buffer_gives mode MiB streams kbps -> one sentence: how far back viewers of each share can go, and what that takes
+buffer_gives() {
+  local shares="1 share" each="" takes
+  if [[ $3 != 1 ]]; then shares="$3 shares" each=" in each"; fi
+  if [[ $1 == ram ]]; then takes="up to $(mb_text $(($2 + 128))) of memory"; else takes="$(mb_text "$2") of disk"; fi
+  printf '%s at once, up to %s kbit/s each: viewers can go back %s%s. That takes %s.' "$shares" "$4" \
+    "$(window_text "$(buffer_window_for "$2" "$3" "$4")")" "$each" "$takes"
 }
 buffer_summary() {
   local where=disk shares="1 share"
@@ -1795,17 +1820,18 @@ buffer_intro() {
   say ""
 }
 
-# buffer_costs mode MiB streams kbps seconds: what the choice takes, in the operator's units.
+# buffer_costs mode MiB streams kbps: what the choice gives and takes, in the operator's units.
 buffer_costs() {
-  local mode=$1 mb=$2 streams=$3 kbps=$4 window=$5 day name=""
+  local mode=$1 mb=$2 streams=$3 kbps=$4 day name=""
   # kbit/s x 125 bytes x 86400 s = kbps x 10.8 MB a day; an hour is kbps x 0.45 MB.
   day=$((streams * kbps * 108 / 1000))
-  say "  ${B}What it takes${R}"
+  say "  ${B}What you get, and what it takes${R}"
+  say "    $(buffer_gives "$mode" "$mb" "$streams" "$kbps")"
   if [[ $mode == disk ]]; then
-    say "    Disk       $(mb_text "$mb") set aside in $DS_DIR/$BUFFER_DIR_NAME, and up to 256 MB of memory"
+    say "    Disk       set aside in $DS_DIR/$BUFFER_DIR_NAME; the service itself takes up to 256 MB of memory"
     say "    Writing    up to $(tenths "$day") GB a day when shares run all 24 hours at the cap; $(tenths $((day / 6))) GB at 4 hours a day"
   else
-    say "    Memory     up to $(mb_text $((mb + 128))), taken from everything else while shares run; nothing is written to disk"
+    say "    Memory     taken from everything else while shares run; nothing is written to disk"
   fi
   say "    Traffic    each viewer downloads up to $(tenths $((kbps * 45 / 10000))) GB per hour at $(tenths $((kbps / 100))) Mbit/s"
   [[ -n $PROVIDER ]] || detect_provider
@@ -1819,19 +1845,51 @@ buffer_costs() {
     warn "This server is at $name, where outgoing traffic is billed by the GB: every viewer's download is on your bill."
   fi
   say "    Viewers    at most $(buffer_viewers) of one share (4 per CPU core, 12 at most)"
-  say "    Delay      viewers see a buffered share about 10 seconds late and can go back $(window_text "$window"); the app says so to the person sharing"
+  say "    Delay      viewers see a buffered share about 10 seconds late; the app says so to the person sharing"
 }
 
-# buffer_prompt strict -> 0 with BUF_MODE, BUF_MB, BUF_STREAMS, BUF_KBPS and BUF_WINDOW chosen; 1 when it stays off.
-# Shows what buffer_check found, then asks: where, how many shares at once, the bitrate cap, how far back. Every
-# question has a default and an environment variable (BUFFER, BUFFER_STREAMS, BUFFER_KBPS, BUFFER_WINDOW, BUFFER_MB).
+# buffer_plan mode streams kbps: sizes the buffer for that many shares at once in what buffer_check left that mode.
+# 0 with BUF_MODE, BUF_STREAMS, BUF_KBPS and BUF_MB set: the size is the longest of 10, 5, 2 and 1 minutes back that
+# fits. When that many shares do not get one minute each, it takes the most that do and BUF_WHY says so. 1 with
+# BUF_WHY, and nothing else changed, when a number is not valid or not even one share fits.
+buffer_plan() {
+  local mode=$1 streams=$2 kbps=$3 max=$BUF_DISK_MB where=disk fit
+  if [[ $mode == ram ]]; then max=$BUF_RAM_MB where=memory; fi
+  BUF_WHY=""
+  if ! [[ $streams =~ ^[1-9][0-9]?$ ]] || ((streams > 64)); then
+    BUF_WHY="Shares at once is a number from 1 to 64, not '$streams'."; return 1
+  fi
+  if ! [[ $kbps =~ ^[1-9][0-9]{2,4}$ ]] || ((kbps < 500 || kbps > 40000)); then
+    BUF_WHY="The bitrate is a number from 500 to 40000, not '$kbps'."; return 1
+  fi
+  fit=$(buffer_fit "$max" "$kbps")
+  if ((fit == 0)); then
+    BUF_WHY="One minute of one share at $kbps kbit/s takes $(mb_text "$(buffer_mb_for 1 "$kbps" 60)"); this server has $(mb_text "$max") of $where for the buffer."
+    return 1
+  fi
+  if ((streams > fit)); then
+    BUF_WHY="One minute of each of $streams shares at $kbps kbit/s takes $(mb_text "$(buffer_mb_for "$streams" "$kbps" 60)"); this server has $(mb_text "$max") of $where for the buffer, which holds $fit at once."
+    streams=$fit
+  fi
+  BUF_MODE=$mode BUF_STREAMS=$streams BUF_KBPS=$kbps BUF_MB=$(buffer_size "$max" "$streams" "$kbps")
+}
+
+# buffer_prompt strict -> 0 with BUF_MODE, BUF_MB, BUF_STREAMS and BUF_KBPS chosen; 1 when it stays off.
+# Shows what buffer_check found and what is offered: two shares at once (fewer where two do not get a minute each),
+# with how far back viewers of each can go and the disk or memory that takes. Then it asks: on or not (the installer;
+# the default is yes), where, how many shares at once, the bitrate cap. How far back follows from the answers and is
+# shown before the last question. Every question has a default and an environment variable (BUFFER, BUFFER_STREAMS,
+# BUFFER_KBPS; BUFFER_MB gives the size outright).
 #   strict 1 (`distortion buffer on`): an answer that does not fit stops the command
 #   strict 0 (the installer): it warns and the install goes on without the feature
 buffer_prompt() {
-  local strict=$1 want=${BUFFER:-} unattended=0 line mode max why="" streams kbps w mb window def i given
-  local opts=() labels=()
+  local strict=$1 want=${BUFFER:-} unattended=0 line mode=disk max streams kbps given=${BUFFER_MB:-}
   if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then unattended=1; fi
-  case $want in ""|off|disk|ram) ;; *) die "BUFFER is off, disk or ram; '$want' is none of them." ;; esac
+  case $want in
+    ""|disk|ram) ;;
+    off) return 1 ;;
+    *) buffer_no "$strict" "BUFFER is off, disk or ram; '$want' is none of them."; return 1 ;;
+  esac
 
   say "  ${B}This server${R}"
   for line in "${BUF_FACTS[@]}"; do say "    $line"; done
@@ -1845,91 +1903,75 @@ buffer_prompt() {
   if [[ $want == disk ]] && ((BUF_DISK_MB == 0)); then buffer_no "$strict" "BUFFER=disk does not fit this server."; return 1; fi
   if [[ $want == ram ]] && ((BUF_RAM_MB == 0)); then buffer_no "$strict" "BUFFER=ram does not fit this server."; return 1; fi
 
-  if [[ $strict == 0 ]]; then
-    def=n
-    if [[ -n $want ]]; then def=y; fi
-    confirm "Turn buffered streaming on?" "$def" || return 1
-  fi
+  # What is offered: on disk where the disk passed (or where it was before), for two shares at once or the number
+  # given. A number given outright that does not fit is a wish that cannot be met; the default is only lowered.
+  if ((BUF_DISK_MB == 0)) || { [[ ${want:-$DISTORTION_BUFFER} == ram ]] && ((BUF_RAM_MB > 0)); }; then mode=ram; fi
+  streams=${BUFFER_STREAMS:-$DISTORTION_BUFFER_STREAMS} kbps=${BUFFER_KBPS:-$DISTORTION_BUFFER_KBPS}
+  if ! buffer_plan "$mode" "$streams" "$kbps"; then buffer_no "$strict" "$BUF_WHY"; return 1; fi
+  if [[ -n $BUF_WHY && -n ${BUFFER_STREAMS:-} ]]; then buffer_no "$strict" "BUFFER_STREAMS=$streams does not fit. $BUF_WHY"; return 1; fi
+  say "  ${B}Offered${R}"
+  if [[ -n $BUF_WHY ]]; then warn "$BUF_WHY"; fi
+  say "    $(buffer_gives "$BUF_MODE" "$BUF_MB" "$BUF_STREAMS" "$BUF_KBPS")"
+  if [[ $strict == 0 ]]; then confirm "Turn buffered streaming on?" y || return 1; fi
 
   if ((BUF_DISK_MB > 0 && BUF_RAM_MB > 0)); then
-    def=1
-    if [[ ${want:-$DISTORTION_BUFFER} == ram ]]; then def=2; fi
-    choose "Where should the buffer live?" "$def" \
+    if [[ $mode == disk ]]; then line=1; else line=2; fi
+    choose "Where should the buffer live?" "$line" \
       "On disk (recommended: memory stays free for calls)" \
       "In memory (nothing is written to disk; the memory is taken from everything else)"
-    if [[ $REPLY == 1 ]]; then mode=disk; else mode=ram; fi
-  elif ((BUF_DISK_MB > 0)); then mode=disk
-  else mode=ram; fi
-  if [[ $mode == disk ]]; then max=$BUF_DISK_MB; else max=$BUF_RAM_MB; fi
-
-  streams=${BUFFER_STREAMS:-$DISTORTION_BUFFER_STREAMS} kbps=${BUFFER_KBPS:-$DISTORTION_BUFFER_KBPS}
+    if [[ $REPLY == 1 ]]; then line=disk; else line=ram; fi
+    if [[ $line != "$mode" ]]; then
+      # The other place has its own room: the number offered is counted again for it.
+      mode=$line
+      if buffer_plan "$mode" "$streams" "$kbps" && [[ -n $BUF_WHY ]]; then warn "$BUF_WHY"; fi
+    fi
+  fi
+  streams=$BUF_STREAMS
   while :; do
     ask "Buffered shares at once (they divide the buffer between them)" "$streams"; streams=$REPLY
     ask "Highest bitrate of one share, in kbit/s (500 to 40000)" "$kbps"; kbps=$REPLY
-    why=""
-    if ! [[ $streams =~ ^[1-9][0-9]?$ ]] || ((streams > 64)); then
-      why="Shares at once is a number from 1 to 64, not '$streams'."; streams=1
-    elif ! [[ $kbps =~ ^[1-9][0-9]{2,4}$ ]] || ((kbps < 500 || kbps > 40000)); then
-      why="The bitrate is a number from 500 to 40000, not '$kbps'."; kbps=20000
-    elif (($(buffer_mb_for "$streams" "$kbps" 60) > max)); then
-      why="One minute of $streams shares at $kbps kbit/s takes $(mb_text "$(buffer_mb_for "$streams" "$kbps" 60)"); this server has $(mb_text "$max") for it."
-    fi
-    [[ -n $why ]] || break
-    if [[ $unattended == 1 ]]; then buffer_no "$strict" "$why"; return 1; fi
-    warn "$why"
+    if buffer_plan "$mode" "$streams" "$kbps" && [[ -z $BUF_WHY ]]; then break; fi
+    if [[ $unattended == 1 ]]; then buffer_no "$strict" "$BUF_WHY"; return 1; fi
+    # Asked again, starting from the last numbers that fit.
+    warn "$BUF_WHY"
+    streams=$BUF_STREAMS kbps=$BUF_KBPS
   done
 
-  given=${BUFFER_MB:-}
   if [[ -n $given ]]; then
-    # The budget given outright: the window follows from it.
-    [[ $given =~ ^[1-9][0-9]*$ ]] || die "BUFFER_MB is a number of MiB, not '$given'."
-    mb=$given
-    window=$(buffer_window_for "$mb" "$streams" "$kbps")
-    if ((mb > max)); then buffer_no "$strict" "BUFFER_MB=$mb is more than this server has for it ($(mb_text "$max"))."; return 1; fi
-    if ((window < 60)); then buffer_no "$strict" "BUFFER_MB=$mb holds less than one minute of $streams shares at $kbps kbit/s."; return 1; fi
-  else
-    for w in 60 120 300 600; do
-      mb=$(buffer_mb_for "$streams" "$kbps" "$w")
-      if ((mb <= max)); then opts+=("$w"); labels+=("$(window_text "$w"): $(mb_text "$mb")"); fi
-    done
-    # The largest window that fits, unless one was asked for.
-    def=${#opts[@]}
-    given=${BUFFER_WINDOW:-}
-    if [[ -n $given ]]; then
-      case $given in 60|120|300|600) ;; *) die "BUFFER_WINDOW is 60, 120, 300 or 600 (seconds), not '$given'." ;; esac
-      if [[ " ${opts[*]} " != *" $given "* ]]; then
-        buffer_no "$strict" "BUFFER_WINDOW=$given does not fit: this server has $(mb_text "$max") for the buffer."; return 1
-      fi
+    # The size given outright: how far back follows from it.
+    if [[ $mode == disk ]]; then max=$BUF_DISK_MB; else max=$BUF_RAM_MB; fi
+    if ! [[ $given =~ ^[1-9][0-9]{0,8}$ ]]; then buffer_no "$strict" "BUFFER_MB is a number of MiB, not '$given'."; return 1; fi
+    if ((given > max)); then buffer_no "$strict" "BUFFER_MB=$given is more than this server has for it ($(mb_text "$max"))."; return 1; fi
+    if (($(buffer_window_for "$given" "$streams" "$kbps") < 60)); then
+      buffer_no "$strict" "BUFFER_MB=$given holds less than one minute of $streams shares at $kbps kbit/s."; return 1
     fi
-    for i in "${!opts[@]}"; do
-      if [[ ${opts[$i]} == "${given:-$DISTORTION_BUFFER_WINDOW}" ]]; then def=$((i + 1)); fi
-    done
-    choose "How far back may viewers go? (and what it takes)" "$def" "${labels[@]}"
-    window=${opts[$((REPLY - 1))]}
-    mb=$(buffer_mb_for "$streams" "$kbps" "$window")
+    BUF_MB=$given
   fi
 
-  buffer_costs "$mode" "$mb" "$streams" "$kbps" "$window"
+  buffer_costs "$BUF_MODE" "$BUF_MB" "$BUF_STREAMS" "$BUF_KBPS"
   confirm "Use these settings?" y || return 1
-  BUF_MODE=$mode BUF_MB=$mb BUF_STREAMS=$streams BUF_KBPS=$kbps BUF_WINDOW=$window
 }
 
 buffer_save() {
   set_env_key DISTORTION_BUFFER_MB "$BUF_MB"
   set_env_key DISTORTION_BUFFER_STREAMS "$BUF_STREAMS"
   set_env_key DISTORTION_BUFFER_KBPS "$BUF_KBPS"
-  set_env_key DISTORTION_BUFFER_WINDOW "$BUF_WINDOW"
   set_env_key DISTORTION_BUFFER "$BUF_MODE"
 }
 
-# buffer_offer: the installer's step, after prepare_dirs made the folder the checks read. A server that passes is
-# offered the feature; unattended it stays off unless BUFFER=disk or BUFFER=ram asks for it. An install that is
-# picked up again keeps what was chosen.
+# buffer_offer: the installer's step, after prepare_dirs made the folder the checks read. The image is looked up
+# first: while it cannot be fetched nothing is offered, in one line. A server that passes the checks is offered the
+# feature with yes as the default; unattended (--yes) that default is taken, BUFFER=off declines it. An install that
+# is picked up again keeps what was chosen. Nothing in here stops the install.
 buffer_offer() {
   step "Buffered streaming (optional)"
   if comp_wanted buffer; then ok "Chosen before: $(buffer_summary)"; return 0; fi
-  if [[ ${BUFFER:-} == off ]] || { [[ -z ${BUFFER:-} ]] && [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; }; then
+  if [[ ${BUFFER:-} == off ]]; then
     say "  Off. 'sudo distortion buffer on' checks this server and turns it on later."
+    return 0
+  fi
+  if ! buffer_pin >/dev/null; then
+    say "  This server's installer cannot fetch the buffer yet ($(comp_ref buffer)), so buffered streaming stays off; 'sudo distortion buffer on' turns it on later."
     return 0
   fi
   buffer_intro
@@ -2084,20 +2126,21 @@ buffer_on() {
   if [[ $NOW == 0 ]] && livekit_busy; then
     die "A call is live. Turning buffered streaming on restarts the gateway; 'distortion buffer on --now' does it anyway."
   fi
+  # The image is looked up before anything is tested or asked.
+  local pin c
+  # shellcheck disable=SC2034 # read through write_pins' name reference
+  local -A pins=()
+  pin=$(buffer_pin) || die "This server's installer cannot fetch the buffer yet ($(comp_ref buffer)). Nothing was changed."
+  if quarantined "$pin"; then
+    die "The newest buffer image did not start on this server after an update; wait for a newer one. Nothing was changed."
+  fi
   prepare_dirs
   buffer_intro
   buffer_check 1 0
   if ! buffer_prompt 1; then say "  Nothing was changed."; return 0; fi
 
   # The image first: the setting is written only once the buffer can really run.
-  local pin c
-  # shellcheck disable=SC2034 # read through write_pins' name reference
-  local -A pins=()
   step "Downloading"
-  pin=$(target_pin buffer) || die "$(comp_ref buffer) is not published on Docker Hub yet. Nothing was changed."
-  if quarantined "$pin"; then
-    die "The newest buffer image did not start on this server after an update; wait for a newer one. Nothing was changed."
-  fi
   pull "$pin" || die "Could not download $pin. Nothing was changed."
   ok "buffer"
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
@@ -3048,7 +3091,7 @@ main() {
     buffer)
       # Only "on" asks; "off" and "status" run anywhere.
       if [[ ${rest[0]:-} == on && $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
-        die "No terminal to ask questions in. Run it from a terminal, or add --yes with BUFFER=disk or BUFFER=ram (see README)."
+        die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
       fi ;;
   esac
   if [[ $cmd == install ]]; then say "${B}Distortion self-host${R} ${DIM}($SCRIPT_VERSION, images :$DS_TAG → $DS_DIR)${R}"; fi
