@@ -192,7 +192,7 @@ For this the server runs one more small service, the buffer. It keeps the stream
 Buffered streams are kept on / (92 GiB free). How much of it may they use, in GiB?
 ```
 
-It proposes half of the free space, in whole GiB. Press Enter to take that, type another amount from 1 to what is free, or type 0 to leave the feature off. "Free" is what is free on the disk that holds `/opt/distortion/data/buffer`, above a reserve: 2 GiB, the room chat files and the desktop client mirror may still fill, and room for the next data copy. On a new server that reserve is about 7.5 GiB.
+It proposes half of the free space, in whole GiB. Press Enter to take that, or type another amount from 1 to what is free. To install without the feature, start the installer with `BUFFER=off`; `sudo distortion buffer off` turns it off afterwards. "Free" is what is free on the disk that holds `/opt/distortion/data/buffer`, above a reserve: 2 GiB, the room chat files and the desktop client mirror may still fill, and room for the next data copy. On a new server that reserve is about 7.5 GiB.
 
 A server qualifies when 1 GiB is free in that sense. That holds one minute of three streams at the highest bitrate, 30 Mbit/s. With less, the installer says:
 
@@ -203,7 +203,7 @@ There is nothing to set for the number of streams, their bitrate or how far back
 **Memory is measured, not asked.** With everything else running, the installer takes 80 % of the memory nothing uses as the buffer's limit: at most the disk you dedicated plus 256 MiB, and never under 256 MiB. It is a ceiling, not a reservation. Most of it is the system's cache of what viewers read, which other programs get back when they need it. A part of it, 32 to 128 MiB, holds pieces that have arrived and aren't written to the disk yet. Where the limit is under 640 MiB the installer says that buffered streams will mostly be read from disk and may skip when the disk is slow, and turns the feature on all the same.
 
 **Some servers are not offered it.**
-- The installer offers nothing, and says nothing, where the disk is one streams don't belong on: an SD card or eMMC (constant writing wears them out), a network, FUSE or memory filesystem, or a disk that writes under 20 MB/s. It measures that by writing 256 MiB twice, never during a call.
+- The installer offers nothing, and says nothing, where the disk is one streams don't belong on: an SD card or eMMC (constant writing wears them out), a network, FUSE or memory filesystem, or a disk that writes under 20 MB/s. It measures that by writing 256 MiB twice, never during a call; a disk that is far too slow is given up on after 18 seconds.
 - It says so in one line where the system runs cgroup v1, where the server is an OpenVZ or LXC container (the buffer's memory can't be bounded there), or while a call is live (run the installer again after the call).
 
 `sudo distortion buffer on` runs the same checks at any later time and always says why it refused.
@@ -236,7 +236,7 @@ Nothing about the buffer ever stops an install, an update or a rollback: the buf
 
 A stream that finishes takes no new video: its viewers watch what is stored to the end. The last line shows how far the disk is behind. The server never makes an upload wait for the disk. When the disk falls so far behind that the waiting pieces no longer fit in memory, the oldest of them are dropped, and the status adds: "The disk did not keep up: N parts of streams were lost since the service started. Viewers who were behind saw them skip." Viewers near the live moment don't notice, because they have read those pieces from memory already. When writes fail outright, it adds "N writes to the disk failed since the service started." After five failed writes in a row the service takes no new streams until a write succeeds, and the status shows "refusing new streams: the disk refuses writes". `distortion status` has one line: "Buffered streaming: 46 GiB of disk, 1.2 GiB in use, 2 streams; ok".
 
-The buffer is updated with the rest of the server, but on its own terms: if its new image doesn't start, only the buffer goes back to its previous one, and the server's update stands. Each night the server checks that the disk you dedicated is still no more than what is free for it. If it is more, it writes a line to the update history and leaves your setting alone. The service itself uses less while the disk is fuller, and takes no new streams when the room is gone.
+The buffer is updated with the rest of the server, but on its own terms: if its new image doesn't start, only the buffer goes back to its previous one, and the server's update stands. A new buffer image restarts the buffer, which ends the streams that run at that moment; the app of the person sharing starts a new stream by itself. Each night the server checks that the disk you dedicated is still no more than what is free for it. If it is more, it writes a line to the update history and leaves your setting alone. The service itself uses less while the disk is fuller, and takes no new streams when the room is gone.
 
 ## Commands
 

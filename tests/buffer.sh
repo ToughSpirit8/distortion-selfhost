@@ -18,24 +18,61 @@ mkdir -p "$DS_DIR/state" "$DS_DIR/$BUFFER_DIR_NAME"
 GIB=1048576 # in kB, the unit the checks read
 GATEWAY_DOMAIN=gateway.example.org LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org
 
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
 # ---- what reads the disk, as it is (the cases below replace these with a server they describe)
 eval "real_$(declare -f write_probe)"
 eval "real_$(declare -f source_is_mmc)"
 eval "real_$(declare -f dir_free_kb)"
-mkdir -p "$work/probe/data/buffer" "$work/probe/data/.buffer-probe.left"
+mkdir -p "$work/probe/data/buffer" "$work/probe/data/.buffer-probe.left" "$work/kept"
 : >"$work/probe/data/.buffer-probe.left/data.killed"
-# A name an earlier test could be led to: a link out of the buffer's folder, which its user owns.
-echo keep >"$work/victim"
-ln -s "$work/victim" "$work/probe/data/buffer/.write-test.$$"
+# What an earlier test left may be a name that leads elsewhere: it is deleted, never followed.
+echo keep >"$work/kept/file"
+ln -s "$work/kept" "$work/probe/data/.buffer-probe.link"
+: >"$work/probe/data/buffer/a-stream"
 chown 10001:10001 "$work/probe/data/buffer"
-rate=$(BUFFER_PROBE_MB=2 real_write_probe "$work/probe/data/buffer") || fail_early=1
-[[ -z ${fail_early:-} && $rate =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: the write test gave '${rate:-}'" >&2; exit 1; }
-[[ $(ls -A "$work/probe/data") == buffer ]] || { echo "FAIL: the write test left files, or did not clean an earlier test's: $(ls -A "$work/probe/data")" >&2; exit 1; }
-[[ $(cat "$work/victim") == keep && -z $(find "$work/probe/data/buffer" -type f) ]] ||
-  { echo "FAIL: the write test wrote in the buffer's own folder, or through a link" >&2; exit 1; }
+# (2 MiB on a busy machine may well take over a second: any whole number is a result, 0 too.)
+rate=$(BUFFER_PROBE_MB=2 real_write_probe "$work/probe/data/buffer") || fail "the write test did not run"
+[[ $rate =~ ^[0-9]+$ ]] || fail "the write test gave '$rate'"
+[[ $(ls -A "$work/probe/data") == buffer ]] || fail "the write test left files, or did not clean an earlier test's: $(ls -A "$work/probe/data")"
+[[ $(cat "$work/kept/file") == keep ]] || fail "the write test followed a link an earlier test left"
+[[ $(ls -A "$work/probe/data/buffer") == a-stream ]] || fail "the write test wrote in the folder the container owns: $(ls -A "$work/probe/data/buffer")"
 # shellcheck disable=SC2016 # the script's own text
-grep -q 'dd of="$file" .*oflag=nofollow' "$repo/install.sh" || { echo "FAIL: the write test's dd follows links" >&2; exit 1; }
+grep -q 'dd of="$file" .*oflag=nofollow' "$repo/install.sh" || fail "the write test's dd follows links"
 echo 'PASS: the write test runs in a folder of its own beside the buffer, cleans up, and writes nothing in the folder the container owns'
+
+# The buffer's folder as a disk of its own (here the container's /dev/shm): the test's folder is inside it, where
+# the container's user could swap names. It stands in that folder, and leaves nothing.
+shm=/dev/shm
+[[ $(stat -c %d "$shm") != "$(stat -c %d /dev)" ]] || fail "this container has no mount at $shm to test with"
+find "$shm" -mindepth 1 -delete
+: >"$shm/a-stream"
+chown 10001:10001 "$shm"
+rate=$(BUFFER_PROBE_MB=2 real_write_probe "$shm") || fail "the write test did not run in a folder that is its own mount"
+[[ $rate =~ ^[0-9]+$ && $(ls -A "$shm") == a-stream ]] || fail "the write test in a mount of its own: '$rate', left $(ls -A "$shm")"
+# The folder it stands in must be the one it made: root's, closed to others, empty, on the buffer's device.
+pd="$work/stand"; mkdir -m 700 "$pd"; dev=$(stat -c %d "$pd")
+(cd "$pd" && probe_dir_ok "$dev") || fail "the test's own new folder was not accepted"
+(cd "$pd" && ! probe_dir_ok "$((dev + 1))") || fail "a folder on another device was accepted"
+(cd "$work/kept" && ! probe_dir_ok "$dev") || fail "a folder that is not empty was accepted"
+chmod 755 "$pd"; (cd "$pd" && ! probe_dir_ok "$dev") || fail "a folder open to others was accepted"
+chmod 700 "$pd"; chown 10001 "$pd"; (cd "$pd" && ! probe_dir_ok "$dev") || fail "a folder of the container's user was accepted"
+echo 'PASS: where the buffer has a disk of its own the write test stands in its own folder, checked, and leaves nothing'
+
+# A disk that is far too slow: the pass is cut off after its time (5 s for 2 MiB), the result is what was written
+# until then, and the second pass is not run. (A dd that writes 1 MiB and then hangs.)
+mkdir "$work/slowbin"
+cat >"$work/slowbin/dd" <<'DD'
+#!/usr/bin/env bash
+for a in "$@"; do if [[ $a == of=* ]]; then head -c 1048576 /dev/zero >"${a#of=}"; fi; done
+exec sleep 60
+DD
+chmod +x "$work/slowbin/dd"
+started=$SECONDS
+rate=$(PATH="$work/slowbin:$PATH" BUFFER_PROBE_MB=2 real_write_probe "$work/probe/data/buffer") || fail "a write test that was cut off gave no result"
+[[ $rate == 0 && $((SECONDS - started)) -lt 9 && $(ls -A "$work/probe/data") == buffer ]] ||
+  fail "a write that hangs: rate '$rate' after $((SECONDS - started)) s, left $(ls -A "$work/probe/data")"
+echo 'PASS: a write test that does not end is cut off, counts as too slow and leaves nothing'
 [[ $(real_dir_free_kb "$work/not-there") == 0 ]] || { echo "FAIL: free space of a folder that cannot be read" >&2; exit 1; }
 real_source_is_mmc '/dev/mmcblk0p2[/@]' || { echo "FAIL: a btrfs subvolume on an SD card was not seen" >&2; exit 1; }
 if real_source_is_mmc '/dev/vda1[/mmcblk]'; then echo "FAIL: a subvolume's name was taken for the device" >&2; exit 1; fi
@@ -44,9 +81,13 @@ echo 'PASS: an unreadable folder has no free space and stops nothing; an SD card
 # The server the checks see. Each case changes what it is about.
 server() {
   T_AVAIL=$((6 * GIB)) T_LIMIT="" T_VIRT=kvm T_FS=ext4 T_SRC=/dev/vda1 T_MMC=0
-  T_FREE=$((100 * GIB)) T_PROBE=180 T_CGROUP2=1 T_BUSY=0 T_PIN=1 T_JSON=""
+  T_FREE=$((100 * GIB)) T_PROBE=180 T_CGROUP2=1 T_BUSY=0 T_PIN=1 T_JSON="" T_HEALTHY=1
+  # What Docker Hub has: the buffer's image; for the gateway the image it runs, unless a case names a newer one.
+  T_HUB=$PIN_C T_HUB_GATEWAY=""
   DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_MEM_MB="" DISTORTION_BUFFER_QUEUE_MB=""
   DISTORTION_TLS=caddy PIN_BUFFER=""
+  # Nothing is known of the server until buffer_check has looked at it.
+  BUF_WHY="" BUF_SILENT=0 BUF_MOUNT="" BUF_FREE_GB=0 BUF_FREE_MB=0 BUF_GB="" BUF_MEM_MB="" BUF_QUEUE_MB=""
   ASSUME_YES=1 HAVE_TTY=0 NOW=0
   unset BUFFER BUFFER_GB BUFFER_MEM_MB
   : >"$DS_DIR/.env"
@@ -66,12 +107,21 @@ livekit_busy() { [[ $T_BUSY == 1 ]]; }
 swarm_listens() { return 0; }
 lock_or_die() { :; }
 PIN_C=docker.io/toughspirit/distortion-buffer@sha256:cc
-target_pin() { [[ $T_PIN == 1 ]] && printf '%s' "$PIN_C"; }
+PIN_D=docker.io/toughspirit/distortion-buffer@sha256:dd
+target_pin() {
+  [[ $T_PIN == 1 ]] || return 1
+  case $1 in
+    buffer) printf '%s' "$T_HUB" ;;
+    gateway) printf '%s' "${T_HUB_GATEWAY:-$(comp_pin gateway)}" ;;
+    *) comp_pin "$1" ;;
+  esac
+}
 buffer_status_json() { printf '%s' "$T_JSON"; }
-fail() { echo "FAIL: $*" >&2; exit 1; }
 said() { grep -qF -- "$1" "$work/said"; }
 # typed line…: the operator at a terminal, typing these lines (an empty one is Enter: the proposal)
 typed() { ASSUME_YES=0 HAVE_TTY=1; printf '%s\n' "$@" >"$work/typed"; exec 3<"$work/typed"; }
+# gone: the operator's terminal went away at a question (Ctrl-D)
+gone() { ASSUME_YES=0 HAVE_TTY=1; exec 3</dev/null; }
 
 # docker compose: the first step (the parts every server runs) and the buffer's own are told apart, and fail on demand.
 dc() {
@@ -84,7 +134,11 @@ docker() { if [[ ${1:-} == inspect ]]; then echo running; fi; }
 sleep() { :; }
 pull() { :; }
 container_ok() { [[ $1 != distortion-buffer || $T_BUFFER_OK == 1 ]]; }
-wait_healthy() { :; }
+wait_healthy() { [[ $T_HEALTHY == 1 ]]; }
+unhealthy_list() { printf 'gateway'; }
+# The copy of the data an update makes, and going back to it: only that they happened.
+take_snapshot() { echo snapshot >>"$work/dc"; printf '%s' "$work/snap.tar"; }
+restore_snapshot() { echo restore >>"$work/dc"; }
 open_swarm_port() { :; }
 install_timer() { :; }
 install_self() { echo self >>"$work/dc"; }
@@ -143,7 +197,8 @@ server; T_FREE=$((RESERVE + GIB - 1))
 if buffer_check 1 2>/dev/null; then fail "under 1 GiB free qualified"; fi
 [[ $BUF_SILENT == 0 && ! -e $work/probed && $BUF_WHY == "This server is not qualified for buffered streaming: it does not have enough free disk space. Free some space and run the installer again to add buffered streaming." ]] ||
   fail "the refusal under 1 GiB: $BUF_WHY"
-# BUFFER_GB: any whole number from 1 to what is free, and nothing else; never before the server was checked.
+# BUFFER_GB: any whole number from 1 to what is free, and nothing else. A server that was not checked has nothing
+# free (`server` starts from there), so no amount is taken before the check.
 server
 BUFFER_GB=92 buffer_choose 0 2>/dev/null && fail "an amount was taken before the server was checked"
 buffer_check 0 2>/dev/null
@@ -158,14 +213,12 @@ echo 'PASS: free space is what is free above the reserve in whole GiB; qualified
 server; buffer_check 0
 typed ''
 buffer_choose 0 2>"$work/said" || fail "Enter was not taken"
-{ [[ $BUF_GB == 46 ]] && said 'Answer 0 to leave buffered streaming off.'; } || fail "Enter takes the proposal: $BUF_GB"
-typed x 200 10
-buffer_choose 0 2>"$work/said" || fail "a good answer after two bad ones was not taken"
-[[ $BUF_GB == 10 && $(grep -c 'The amount is a whole number of GiB from 1 to 92.' "$work/said") == 2 ]] || fail "asked again after an answer that does not fit: $BUF_GB"
-typed 0
-if buffer_choose 0 2>/dev/null; then fail "0 turned it on"; fi
-[[ -z $BUF_WHY ]] || fail "declining is not a refusal: $BUF_WHY"
-echo 'PASS: at a terminal Enter takes the proposal, an answer out of range is asked again, and 0 declines'
+[[ $BUF_GB == 46 ]] || fail "Enter takes the proposal: $BUF_GB"
+if grep -q . "$work/said"; then fail "more than the one question was put: $(cat "$work/said")"; fi
+typed x 200 0 10
+buffer_choose 0 2>"$work/said" || fail "a good answer after three bad ones was not taken"
+[[ $BUF_GB == 10 && $(grep -c 'The amount is a whole number of GiB from 1 to 92.' "$work/said") == 3 ]] || fail "asked again after an answer that does not fit: $BUF_GB"
+echo 'PASS: at a terminal Enter takes the proposal, and an answer that is not from 1 to what is free is asked again'
 
 # ---- memory: measured after the stack is up, never asked
 # unused, dedicated -> limit, queue, the line under 640 MiB (the table of the design, row by row)
@@ -251,13 +304,13 @@ running off
 BUFFER=on BUFFER_GB=8 BUFFER_MEM_MB=700 buffer_offer 2>/dev/null
 [[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == 8192 && $DISTORTION_BUFFER_MEM_MB == 700 && $DISTORTION_BUFFER_QUEUE_MB == 128 ]] ||
   fail "BUFFER_GB and BUFFER_MEM_MB: $DISTORTION_BUFFER_MB $DISTORTION_BUFFER_MEM_MB $DISTORTION_BUFFER_QUEUE_MB"
-# At a terminal: Enter takes the proposal, 0 declines.
+# At a terminal: Enter takes the proposal, an amount is taken as typed.
 running off; typed ''
 buffer_offer 2>/dev/null
 [[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == $((46 * 1024)) ]] || fail "Enter at the question: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB"
-running off; typed 0
-buffer_offer 2>"$work/said"
-{ is_off && said "Off. 'sudo distortion buffer on' checks this server and turns it on later." && [[ ! -e $work/dc ]]; } || fail "0 at the question: $DISTORTION_BUFFER"
+running off; typed 5
+buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == 5120 ]] || fail "5 at the question: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB"
 # BUFFER=off declines in one line, before anything is tested; a word that is neither is off too.
 running off
 BUFFER=off buffer_offer 2>"$work/said"
@@ -269,7 +322,7 @@ BUFFER=disk buffer_offer 2>"$work/said" || fail "BUFFER=disk stopped the install
 running off
 BUFFER_GB=500 buffer_offer 2>"$work/said" || fail "BUFFER_GB out of range stopped the install"
 { is_off && said "BUFFER_GB is a whole number of GiB from 1 to 92" && [[ ! -e $work/dc ]]; } || fail "BUFFER_GB=500: $(cat "$work/said")"
-echo 'PASS: --yes turns it on with half of the free disk; BUFFER_GB and BUFFER_MEM_MB answer outright; BUFFER=off, 0 and a wish that does not fit leave it off'
+echo 'PASS: --yes turns it on with half of the free disk; BUFFER_GB and BUFFER_MEM_MB answer outright; BUFFER=off and a wish that does not fit leave it off'
 
 # A disk that streams do not belong on: no offer, and not a word.
 for bad in T_MMC=1 T_FS=nfs4 T_FS=fuse.sshfs T_FS=tmpfs T_PROBE=12 T_PROBE=; do
@@ -299,17 +352,22 @@ if out=$( (buffer_on) 2>&1 ); then fail "'buffer on' went on without the disk sp
 echo "PASS: a bad disk is silent in the offer and explained by 'buffer on'; cgroup v1, OpenVZ, LXC, a live call and too little disk get one line"
 
 # The offer comes after the start: a new server's parts are up before anything is asked or measured.
-(
-  rm -f "$DS_DIR/compose.yml" "$DS_DIR/state/images.env" "$work/dc"
+# new_server: an install that was begun (its .env is there) and now runs to its end. Called in a subshell.
+new_server() {
+  rm -f "$DS_DIR/compose.yml" "$DS_DIR/state/images.env" "$work/dc" "$DS_DIR/state/history.log"
   server
   T_REQUIRED_UP=1 T_BUFFER_UP=1 T_BUFFER_OK=1
   printf '%s\n' "GATEWAY_DOMAIN=$GATEWAY_DOMAIN" >"$DS_DIR/.env"
-  for f in preflight install_docker host_tuning offer_baseline mark_livekit_ip public_checks reach_checks show_claim closing; do eval "$f() { :; }"; done
+  for f in preflight install_docker host_tuning offer_baseline mark_livekit_ip public_checks reach_checks show_claim; do eval "$f() { :; }"; done
+  closing() { echo closing >>"$work/dc"; }
   first_pins() {
     printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
     load_pins
   }
   write_probe() { echo probe >>"$work/dc"; printf '180'; }
+}
+(
+  new_server
   cmd_install 2>"$work/said" || fail "the install stopped"
   [[ $(grep -n . "$work/dc" | grep -m1 -F 'up -d --remove-orphans') == 1:* ]] || fail "the server's parts are not started first: $(cat "$work/dc")"
   [[ $(grep -n '^probe$' "$work/dc" | cut -d: -f1) -gt 1 ]] || fail "the disk was tested before the start: $(cat "$work/dc")"
@@ -317,9 +375,22 @@ echo "PASS: a bad disk is silent in the offer and explained by 'buffer on'; cgro
   [[ $(grep -n 'All services healthy\|Buffered streaming (optional)' "$work/said" | cut -d: -f2- | tr -d '\n') == *"All services healthy"*"Buffered streaming (optional)"* ]] ||
     fail "the offer is not made after the start: $(cat "$work/said")"
   grep -q '^DISTORTION_BUFFER=on$' "$DS_DIR/.env" || fail "the install under --yes did not turn it on"
-  [[ $(tail -n 1 "$work/dc") == self ]] || fail "the install did not go on after the offer"
+  [[ $DISTORTION_BUFFER == on && $PIN_BUFFER == "$PIN_C" ]] || fail "the install does not know what the offer settled: $DISTORTION_BUFFER $PIN_BUFFER"
+  # The command is in place before the disk is tested, so an offer that is broken off leaves a whole server.
+  [[ $(grep -n '^self$' "$work/dc" | cut -d: -f1) -lt $(grep -n '^probe$' "$work/dc" | cut -d: -f1) ]] || fail "the disk was tested before the command was installed: $(cat "$work/dc")"
+  grep -q ' installed$' "$DS_DIR/state/history.log" || fail "the history does not say installed"
+  [[ $(tail -n 1 "$work/dc") == closing ]] || fail "the install did not go on after the offer"
 ) || exit 1
-echo 'PASS: the offer comes after the first start, and the install goes on after it'
+# The terminal goes away at the question (Ctrl-D, after "y" to going on with the install): the offer ends there,
+# the install does not.
+(
+  new_server
+  typed y
+  stopped cmd_install
+  [[ $STOPPED == 0 && $(tail -n 1 "$work/dc") == closing ]] || fail "a question without an answer stopped the install: $(cat "$work/dc")"
+  if grep -q '^DISTORTION_BUFFER=on$' "$DS_DIR/.env" || grep -q -- '--no-deps buffer' "$work/dc"; then fail "a question without an answer turned the buffer on"; fi
+) || exit 1
+echo 'PASS: the offer comes after the first start and after the command is installed, and the install goes on after it, also when the question gets no answer'
 
 # ---- compose
 # Turned on, but the image is not pinned: the part cannot run, so nothing points at it.
@@ -469,9 +540,6 @@ running on; T_AVAIL=$((GIB))
 out=$( (BUFFER_GB=2; buffer_on; grep '^DISTORTION_BUFFER' "$DS_DIR/.env") 2>&1 ) || fail "'buffer on' run again failed: $out"
 [[ $out == *"DISTORTION_BUFFER_MB=2048"* && $out == *"DISTORTION_BUFFER_MEM_MB=819"* && $out == *"DISTORTION_BUFFER_QUEUE_MB=128"* && $out == *"DISTORTION_BUFFER=on"* ]] ||
   fail "'buffer on' run again: $out"
-running on; typed 0
-out=$( (buffer_on; cat "$DS_DIR/.env") 2>&1 ) || fail "'buffer on' answered with 0 failed"
-[[ $out == *"Nothing was changed."* && $out == *"DISTORTION_BUFFER_MB=4096"* && $out == *"DISTORTION_BUFFER=on"* ]] || fail "'buffer on' answered with 0: $out"
 echo "PASS: 'buffer on' says why it refused, ends with the buffer off when it cannot be started, and run again changes the amount"
 
 # ---- the installer run again on an installed server
@@ -528,6 +596,130 @@ buffer_offer 2>"$work/said" || fail "an image that failed here stopped the insta
 { is_off && said 'The newest buffer image did not start on this server after an update' && ! grep -q 'up -d' "$work/dc" 2>/dev/null; } || fail "an image that failed here was started: $(cat "$work/said")"
 rm -f "$DS_DIR/state/quarantine" "$DS_DIR/state/history.log"
 echo 'PASS: a rollback cannot leave the profile on without a pin, and keeps a buffer that was turned on since'
+
+# ---- `buffer off`
+running on
+mkdir "$DS_DIR/$BUFFER_DIR_NAME/s1"; : >"$DS_DIR/$BUFFER_DIR_NAME/s1/segment"; : >"$DS_DIR/$BUFFER_DIR_NAME/.trash"
+buffer_off 2>"$work/said" || fail "'buffer off' failed"
+{ is_off && grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && ! grep -q PIN_BUFFER "$DS_DIR/state/images.env"; } || fail "'buffer off' left it on: $DISTORTION_BUFFER $PIN_BUFFER"
+[[ -d $DS_DIR/$BUFFER_DIR_NAME && -z $(ls -A "$DS_DIR/$BUFFER_DIR_NAME") ]] || fail "'buffer off' left what the buffer held: $(ls -A "$DS_DIR/$BUFFER_DIR_NAME")"
+{ said 'Buffered streaming is off; the buffer and what it held are removed' && grep -q 'buffered streaming off$' "$DS_DIR/state/history.log" &&
+  grep -qx '1|up -d --remove-orphans' "$work/dc"; } || fail "'buffer off': $(cat "$work/said")"
+# It restarts the gateway: not during a call, unless --now.
+running on; T_BUSY=1
+if out=$( (buffer_off) 2>&1 ); then fail "'buffer off' went on during a call"; fi
+[[ $out == *"A call is live. Turning buffered streaming off restarts the gateway"* && ! -e $work/dc ]] || fail "'buffer off' during a call: $out"
+NOW=1
+buffer_off 2>/dev/null || fail "'buffer off --now' failed"
+is_off || fail "'buffer off --now' left it on"
+# The buffer's folder is a disk of its own, mounted there (the container's /dev/shm stands in): a mount cannot be
+# removed, only emptied. Off must end off all the same, and a resumed install must go on.
+dir_name=$BUFFER_DIR_NAME
+BUFFER_DIR_NAME=$(realpath -m --relative-to="$DS_DIR" "$shm")
+running on
+: >"$shm/a-stream"
+stopped buffer_off
+[[ $STOPPED == 0 ]] || fail "'buffer off' stopped where the buffer's folder is a mount"
+{ grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && ! grep -q PIN_BUFFER "$DS_DIR/state/images.env" && ! gateway_points_at_buffer &&
+  [[ -d $shm && -z $(ls -A "$shm") ]]; } || fail "'buffer off' on a mount left it half on: $(cat "$DS_DIR/.env") $(ls -A "$shm")"
+running on; T_BUFFER_UP=0
+: >"$shm/a-stream"
+stopped first_start
+[[ $STOPPED == 0 ]] || fail "a buffer that cannot start stopped an install where its folder is a mount"
+{ grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && [[ -z $(ls -A "$shm") ]]; } || fail "a buffer that cannot start on a mount was left on"
+BUFFER_DIR_NAME=$dir_name
+echo "PASS: 'buffer off' removes the buffer and empties its folder, also where the folder is a mount that cannot be removed"
+
+# ---- the settings files are replaced only by one written in full
+running off
+before=$(cat "$DS_DIR/state/images.env")
+declare -A some=([gateway]=docker.io/toughspirit/distortion-gateway@sha256:ee)
+if (DS_DIR="$work/not-there"; write_pins some) 2>/dev/null; then fail "pins were written where they cannot be"; fi
+write_pins some
+[[ $(grep -c . "$DS_DIR/state/images.env") == 2 && $(cat "$DS_DIR/state/images.env") == *PIN_GATEWAY=*sha256:ee ]] || fail "the pins as written: $(cat "$DS_DIR/state/images.env")"
+printf '%s\n' "$before" >"$DS_DIR/state/images.env"
+# .env cannot be read (it is gone): the key is not set, no empty file takes its place, nothing is left lying.
+running off; rm "$DS_DIR/.env"
+if set_env_key DISTORTION_BUFFER on 2>/dev/null; then fail "a key was set in an .env that cannot be read"; fi
+[[ $DISTORTION_BUFFER == off && ! -e $DS_DIR/.env && -z $(find "$DS_DIR" -maxdepth 1 -name '.env.*') ]] || fail "a failed write left: $(ls -A "$DS_DIR")"
+# Turning the buffer on where the settings cannot be written: it says so, and nothing is started.
+running off
+(
+  set_env_key() { return 1; }
+  buffer_offer 2>"$work/said" || fail "settings that cannot be written stopped the install"
+  { said "The settings could not be written in $DS_DIR (is the disk full?). 'sudo distortion buffer on' tries again." && [[ $DISTORTION_BUFFER == off ]] &&
+    ! grep -q 'up -d' "$work/dc" 2>/dev/null && ! grep -q '^DISTORTION_BUFFER=on$' "$DS_DIR/.env"; } || fail "settings that cannot be written: $(cat "$work/said")"
+) || exit 1
+echo 'PASS: a settings file that cannot be written stays as it was, and the buffer is not started on half of its settings'
+
+# ---- updates: the buffer's image is tried on its own
+# Only the buffer has a new image: no copy of the data, nothing else is stopped, and it is watched for a minute.
+running on; T_HUB=$PIN_D
+rm -f "$DS_DIR/state/images.prev.env"
+do_update manual 2>"$work/said" || fail "an update of the buffer alone failed"
+{ [[ $PIN_BUFFER == "$PIN_D" ]] && grep -qx "PIN_BUFFER=$PIN_D" "$DS_DIR/state/images.env" && grep -q 'updated buffer: dd$' "$DS_DIR/state/history.log"; } ||
+  fail "the buffer's new image was not kept: $PIN_BUFFER"
+{ [[ $(grep -c -- '--no-deps buffer' "$work/dc") == 1 && ! -e $DS_DIR/state/images.prev.env ]] && ! grep -q 'snapshot\||stop' "$work/dc"; } ||
+  fail "an update of the buffer alone copied the data or stopped the server: $(cat "$work/dc")"
+do_update manual 2>"$work/said" || fail "an update with nothing new failed"
+said 'Nothing to update.' || fail "nothing new: $(cat "$work/said")"
+# `distortion check` only tells.
+running on; T_HUB=$PIN_D
+do_update check 2>"$work/said"
+{ [[ $PIN_BUFFER == "$PIN_C" && ! -e $work/dc ]] && said "Run 'distortion update' to install."; } || fail "'check' changed something: $PIN_BUFFER"
+# The new image does not become healthy: the buffer goes back to the one it ran, that image is skipped from then
+# on, and the update does not count as failed.
+running on; T_HUB=$PIN_D T_BUFFER_OK=0
+do_update manual 2>"$work/said" || fail "a buffer image that does not start made the update fail"
+{ [[ $PIN_BUFFER == "$PIN_C" && $DISTORTION_BUFFER == on ]] && grep -qx "PIN_BUFFER=$PIN_C" "$DS_DIR/state/images.env" && grep -qxF "$PIN_D" "$DS_DIR/state/quarantine" &&
+  gateway_points_at_buffer && said 'buffer did not become healthy with its new image; it goes back to the previous one.'; } ||
+  fail "a buffer image that does not start: $PIN_BUFFER $(cat "$work/said")"
+T_BUFFER_OK=1
+do_update manual 2>"$work/said" || fail "the update after a skipped image failed"
+{ [[ $PIN_BUFFER == "$PIN_C" ]] && said 'failed here before; skipped until a newer image' && said 'Nothing to update.'; } || fail "an image that failed here was tried again: $(cat "$work/said")"
+# A buffer that had no image (it could not be started before) and whose new one does not start either stays off,
+# with its setting kept; one that starts is on again.
+no_image() {
+  running on
+  printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
+  load_pins; render_all; rm -f "$work/dc"
+  T_HUB=$PIN_D
+}
+no_image; T_BUFFER_OK=0
+do_update manual 2>"$work/said" || fail "a buffer that stays off made the update fail"
+{ [[ -z $PIN_BUFFER && $DISTORTION_BUFFER == on ]] && ! gateway_points_at_buffer && said 'buffer did not become healthy; it stays off until a newer image is published.' &&
+  grep -qx '1|up -d --remove-orphans' "$work/dc"; } || fail "a buffer without an image whose new one does not start: $PIN_BUFFER $(cat "$work/said")"
+no_image
+do_update manual 2>"$work/said" || fail "an update that brings the buffer back failed"
+{ [[ $PIN_BUFFER == "$PIN_D" ]] && gateway_points_at_buffer; } || fail "the buffer did not come back with a new image: $PIN_BUFFER"
+# The gateway and the buffer both have a new image, and the gateway's does not become healthy: everything goes back,
+# the buffer to the image it ran, and only the gateway's image is marked as failed.
+running on; T_HUB=$PIN_D T_HUB_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:bb T_HEALTHY=0
+if do_update manual 2>"$work/said"; then fail "an update whose gateway is not healthy counted as done"; fi
+{ [[ $PIN_GATEWAY == *sha256:aa && $PIN_BUFFER == "$PIN_C" ]] && grep -qx "PIN_BUFFER=$PIN_C" "$DS_DIR/state/images.env" && gateway_points_at_buffer &&
+  grep -qx restore "$work/dc" && grep -qxF "$T_HUB_GATEWAY" "$DS_DIR/state/quarantine" && ! grep -qxF "$PIN_D" "$DS_DIR/state/quarantine"; } ||
+  fail "going back after a failed update: $PIN_GATEWAY $PIN_BUFFER $(cat "$DS_DIR/state/quarantine")"
+echo 'PASS: a new buffer image is tried on its own: kept when it starts, taken back and skipped when it does not, and never the reason an update fails'
+
+# ---- `distortion rollback` on a server whose buffer was turned on after the last update
+# The earlier pins do not name the buffer: it keeps the image it runs, and the gateway stays pointed at it.
+turned_on_since() {
+  running on; T_HEALTHY=1
+  printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:99 >"$DS_DIR/state/images.prev.env"
+}
+turned_on_since
+roll_back "$work/snap.tar" 2>"$work/said" || fail "going back failed"
+{ [[ $PIN_GATEWAY == *sha256:99 && $PIN_BUFFER == "$PIN_C" ]] && grep -qx "PIN_BUFFER=$PIN_C" "$DS_DIR/state/images.env" && gateway_points_at_buffer &&
+  [[ $(compose_profiles) == tls,buffer ]] && grep -q -- '--no-deps buffer' "$work/dc" && said 'Back on the previous version'; } ||
+  fail "going back lost a buffer that was turned on since: $PIN_GATEWAY $PIN_BUFFER"
+# Unless that image failed here: then the buffer is off until an update finds another, and the server goes back.
+turned_on_since
+printf '%s\n' "$PIN_C" >"$DS_DIR/state/quarantine"
+roll_back "$work/snap.tar" 2>"$work/said" || fail "going back without a buffer image failed"
+{ [[ $PIN_GATEWAY == *sha256:99 && -z $PIN_BUFFER && $DISTORTION_BUFFER == on && $(compose_profiles) == tls ]] && ! gateway_points_at_buffer &&
+  said 'buffer has no image to go back to' && ! grep -q -- '--no-deps buffer' "$work/dc"; } || fail "going back with a buffer image that failed here: $PIN_BUFFER $(cat "$work/said")"
+rm -f "$DS_DIR/state/quarantine" "$DS_DIR/state/history.log" "$DS_DIR/state/images.prev.env"
+echo 'PASS: going back keeps a buffer that was turned on since, or leaves it off when its image failed here'
 
 # ---- the nightly check
 running on

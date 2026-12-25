@@ -197,13 +197,17 @@ load_pins() {
 }
 installed() { [[ -f $DS_DIR/.env && -f $DS_DIR/state/images.env && -f $DS_DIR/compose.yml ]]; }
 
-# set_env_key KEY VALUE: replace or append one line of .env, keeping mode 600.
+# set_env_key KEY VALUE: replace or append one line of .env, keeping mode 600. The file is replaced only by a new one
+# that was written in full: every step checks itself, because some callers run where `set -e` does not apply. 1, with
+# .env and the variable as they were, when it could not be written.
 set_env_key() {
   local f="$DS_DIR/.env" tmp
-  tmp=$(mktemp "$DS_DIR/.env.XXXXXX")
-  awk -v k="$1" -v v="$2" 'BEGIN {done = 0} index($0, k "=") == 1 {print k "=" v; done = 1; next} {print} END {if (!done) print k "=" v}' "$f" >"$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$f"
+  tmp=$(mktemp "$DS_DIR/.env.XXXXXX") || return 1
+  if ! { awk -v k="$1" -v v="$2" 'BEGIN {done = 0} index($0, k "=") == 1 {print k "=" v; done = 1; next} {print} END {if (!done) print k "=" v}' "$f" >"$tmp" &&
+    chmod 600 "$tmp" && mv "$tmp" "$f"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
   printf -v "$1" '%s' "$2"
 }
 
@@ -299,18 +303,19 @@ target_pin() {
     grep -m1 -E "^${repo//./\\.}@sha256:[0-9a-f]{64}$" || return 1
 }
 
+# Like set_env_key: images.env is replaced only by a new file that was written in full. 1, with the file as it was,
+# when it could not be.
 write_pins() { # name of an associative array: component -> pin
   local -n _wp_pins=$1
-  local c tmp
-  tmp=$(mktemp "$DS_DIR/state/images.XXXXXX")
-  {
-    echo "# The images this server runs, by digest. Written by distortion; do not edit."
-    for c in "${COMPONENTS[@]}"; do
-      if [[ -n ${_wp_pins[$c]:-} ]]; then echo "PIN_$(comp_var "$c")=${_wp_pins[$c]}"; fi
-    done
-  } >"$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$DS_DIR/state/images.env"
+  local c tmp lines=("# The images this server runs, by digest. Written by distortion; do not edit.")
+  for c in "${COMPONENTS[@]}"; do
+    if [[ -n ${_wp_pins[$c]:-} ]]; then lines+=("PIN_$(comp_var "$c")=${_wp_pins[$c]}"); fi
+  done
+  tmp=$(mktemp "$DS_DIR/state/images.XXXXXX") || return 1
+  if ! { printf '%s\n' "${lines[@]}" >"$tmp" && chmod 600 "$tmp" && mv "$tmp" "$DS_DIR/state/images.env"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 quarantined() { grep -qxF "$1" "$DS_DIR/state/quarantine" 2>/dev/null; }
@@ -1712,33 +1717,55 @@ buffer_bad_fs() {
   esac
 }
 
+# probe_dir_ok device -> 0 when the folder the shell stands in is one the write test just made: root's, open to
+# nobody else, empty, and on that device.
+probe_dir_ok() { [[ $(stat -c '%u %a %d' . 2>/dev/null) == "0 700 $1" && -z $(ls -A . 2>/dev/null) ]]; }
+
 # write_probe dir -> MB/s the folder's disk takes: $BUFFER_PROBE_MB MiB written and synced to the disk, twice, the
 # worse result. The data is one random block repeated, so a disk that compresses cannot flatter itself. It runs at
 # low I/O and CPU priority. Nothing when it could not run.
+# A pass is given the time a disk at $BUFFER_MIN_MBS MB/s needs for it, and 5 s more. One that is not done by then
+# is cut off: the disk is too slow whatever the rest would show, the result is what it took until then, and the
+# second pass is not run. So the test never takes much longer than half a minute.
 # The buffer's folder belongs to the container's user, and this runs as root: it never writes to a name that user
 # could have put there. It writes in a folder of its own that only root can enter, with a random name, beside the
 # buffer's folder (the same filesystem), to a file made there with a random name, and never through a link. Only
-# where the buffer's folder is a mount of its own does that folder go inside it. What an earlier test left behind
-# (one that was killed) is deleted first, and this one's files are gone when it ends, however it ends.
+# where the buffer's folder is a mount of its own does that folder go inside it, where the container's user could
+# swap the name for a link to somewhere else. So the test steps into its folder once, checks that it stands in what
+# it made (probe_dir_ok) and writes by names relative to that: a name swapped afterwards leads it nowhere. What an
+# earlier test left behind (one that was killed) is deleted first, and this one's files are gone when it ends,
+# however it ends.
 write_probe() (
-  local dir=$1 parent probe block file i start end ms rate worst="" pre=()
+  local dir=$1 parent dev probe block file i start end ms rate worst="" pre=() limit st
   parent=$(dirname -- "$dir")
-  if [[ $(stat -c %d -- "$dir" 2>/dev/null) != "$(stat -c %d -- "$parent" 2>/dev/null)" ]]; then parent=$dir; fi
+  dev=$(stat -c %d -- "$dir" 2>/dev/null) || exit 1
+  if [[ $dev != "$(stat -c %d -- "$parent" 2>/dev/null)" ]]; then parent=$dir; fi
   rm -rf -- "$parent"/.buffer-probe.* 2>/dev/null || true
   probe=$(mktemp -d "$parent/.buffer-probe.XXXXXXXXXX") || exit 1
-  trap 'rm -rf -- "$probe"' EXIT
-  block=$(mktemp "$probe/block.XXXXXXXXXX") || exit 1
+  trap 'cd /; rm -rf -- "$probe"' EXIT
+  cd -P -- "$probe" 2>/dev/null || exit 1
+  probe_dir_ok "$dev" || exit 1
+  trap 'rm -f -- ./block.* ./data.*; cd /; rm -rf -- "$probe"' EXIT
+  block=$(mktemp ./block.XXXXXXXXXX) || exit 1
   head -c 1048576 /dev/urandom >"$block" || exit 1
   if command -v ionice >/dev/null; then pre+=(ionice -c2 -n7); fi
   if command -v nice >/dev/null; then pre+=(nice -n 19); fi
+  limit=$((BUFFER_PROBE_MB * 1048576 / (BUFFER_MIN_MBS * 1000000) + 5))
   for _ in 1 2; do
-    file=$(mktemp "$probe/data.XXXXXXXXXX") || exit 1
+    file=$(mktemp ./data.XXXXXXXXXX) || exit 1
     start=$(date +%s%N)
-    for ((i = 0; i < BUFFER_PROBE_MB; i++)); do cat "$block"; done |
-      "${pre[@]}" dd of="$file" bs=1M iflag=fullblock oflag=nofollow conv=fdatasync status=none 2>/dev/null || exit 1
+    st=0
+    for ((i = 0; i < BUFFER_PROBE_MB; i++)); do cat "$block"; done 2>/dev/null |
+      "${pre[@]}" timeout -k 5 "$limit" dd of="$file" bs=1M iflag=fullblock oflag=nofollow conv=fdatasync status=none 2>/dev/null || st=$?
     end=$(date +%s%N)
     ms=$(((end - start) / 1000000))
     if ((ms < 1)); then ms=1; fi
+    if ((st == 124 || st == 137)); then
+      # Cut off: what reached the file until then, as MB a second.
+      printf '%s' $(($(stat -c %s -- "$file" 2>/dev/null || echo 0) / (ms * 1000)))
+      exit 0
+    fi
+    ((st == 0)) || exit 1
     # MiB written, as MB (1000 x 1000 bytes) a second.
     rate=$((BUFFER_PROBE_MB * 1048576 / (ms * 1000)))
     if [[ -z $worst ]] || ((rate < worst)); then worst=$rate; fi
@@ -1863,11 +1890,10 @@ buffer_intro() {
 
 buffer_gb_ok() { [[ $1 =~ ^[1-9][0-9]{0,6}$ ]] && (($1 <= BUF_FREE_GB)); }
 
-# buffer_choose strict -> 0 with BUF_GB, BUF_MEM_MB and BUF_QUEUE_MB settled; 1 when it stays off (BUF_WHY is empty
-# when the operator declined). After buffer_check passed. There is one question: how much of the disk streams may
-# use, in whole GiB from 1 to what is free, proposing half of it. --yes takes the proposal; BUFFER_GB answers it
-# outright. At a terminal 0 leaves the feature off. The memory is measured, never asked (buffer_memory);
-# BUFFER_MEM_MB gives it in place of the measurement.
+# buffer_choose strict -> 0 with BUF_GB, BUF_MEM_MB and BUF_QUEUE_MB settled; 1, with the reason in BUF_WHY, when a
+# variable does not fit. After buffer_check passed. There is one question: how much of the disk streams may use, in
+# whole GiB from 1 to what is free, proposing half of it. --yes takes the proposal; BUFFER_GB answers it outright.
+# The memory is measured, never asked (buffer_memory); BUFFER_MEM_MB gives it in place of the measurement.
 #   strict 1 (`distortion buffer on`): a variable that does not fit stops the command
 #   strict 0 (the installer): it warns and the install goes on without the feature
 buffer_choose() {
@@ -1884,10 +1910,8 @@ buffer_choose() {
     fi
     BUF_GB=$given
   else
-    if [[ $asking == 1 ]]; then say "  Answer 0 to leave buffered streaming off."; fi
     while :; do
       ask "Buffered streams are kept on $BUF_MOUNT ($BUF_FREE_GB GiB free). How much of it may they use, in GiB?" "$proposal"
-      if [[ $REPLY == 0 ]]; then return 1; fi
       if buffer_gb_ok "$REPLY"; then BUF_GB=$REPLY; break; fi
       if [[ $asking == 0 ]]; then buffer_no "$strict" "The amount is a whole number of GiB from 1 to $BUF_FREE_GB, not '$REPLY'."; return 1; fi
       warn "The amount is a whole number of GiB from 1 to $BUF_FREE_GB."
@@ -1897,18 +1921,19 @@ buffer_choose() {
   if [[ $BUF_MEM_LOW == 1 ]]; then say "  $BUFFER_LOW_MEMORY"; fi
 }
 
+# buffer_save: what buffer_choose settled, into .env; "on" last, so a write that fails leaves the feature off.
 buffer_save() {
-  set_env_key DISTORTION_BUFFER_MB $((BUF_GB * 1024))
-  set_env_key DISTORTION_BUFFER_MEM_MB "$BUF_MEM_MB"
-  set_env_key DISTORTION_BUFFER_QUEUE_MB "$BUF_QUEUE_MB"
-  set_env_key DISTORTION_BUFFER on
+  set_env_key DISTORTION_BUFFER_MB $((BUF_GB * 1024)) &&
+    set_env_key DISTORTION_BUFFER_MEM_MB "$BUF_MEM_MB" &&
+    set_env_key DISTORTION_BUFFER_QUEUE_MB "$BUF_QUEUE_MB" &&
+    set_env_key DISTORTION_BUFFER on
 }
 
 # buffer_offer: the installer's step, once the server runs: after the first start on a new server, and when the
 # installer is run again on an installed one. Where the feature is on it says so and is done; BUFFER=off declines in
 # one line. A server whose disk streams do not belong on is offered nothing and told nothing; the other refusals are
-# one line. Then the one question (buffer_choose), and the buffer is started as `distortion buffer on` does. Nothing
-# in here stops the install: a buffer that does not start is off again, with a warning.
+# one line. Then the one question (buffer_choose), and the buffer is started as `distortion buffer on` does. A
+# buffer that does not start is off again, with a warning. The installer calls it through buffer_offer_safe.
 buffer_offer() {
   local title="Buffered streaming (optional)"
   if comp_wanted buffer; then step "$title"; ok "Chosen before: $(buffer_summary)"; return 0; fi
@@ -1929,12 +1954,16 @@ buffer_offer() {
   fi
   step "$title"
   buffer_intro
-  if ! buffer_choose 0; then
-    if [[ -z $BUF_WHY ]]; then say "  Off. 'sudo distortion buffer on' checks this server and turns it on later."; fi
-    return 0
-  fi
+  buffer_choose 0 || return 0
   buffer_start || warn "$BUF_WHY 'sudo distortion buffer on' tries again."
   return 0
+}
+# buffer_offer_safe: the offer, in a shell of its own, so that nothing in it ends the install: not a step that
+# stops, and not a question that gets no answer (Ctrl-D). What it settled is read back from the files.
+buffer_offer_safe() {
+  (buffer_offer) || true
+  load_env
+  load_pins
 }
 
 # The buffer's part of compose.yml. It is under the profile `buffer`, which dc turns on only when the image is
@@ -2108,13 +2137,15 @@ buffer_tidy() {
   find "$dir" -mindepth 1 -delete 2>/dev/null || true
 }
 
-# buffer_remove: the container, what it held, the setting and the pin; then the gateway without the buffer.
+# buffer_remove: the container, what it held, the setting and the pin; then the gateway without the buffer. The
+# folder is emptied, not removed: it may be a disk of its own mounted there, which cannot be removed, and nothing
+# about the files may keep the setting from being turned off.
 buffer_remove() {
-  local c
+  local c dir="${DS_DIR:?}/$BUFFER_DIR_NAME"
   # shellcheck disable=SC2034 # read through write_pins' name reference
   local -A pins=()
   docker rm -f distortion-buffer >/dev/null 2>&1 || true
-  rm -rf -- "${DS_DIR:?}/$BUFFER_DIR_NAME"
+  if [[ -d $dir ]]; then find "$dir" -mindepth 1 -delete 2>/dev/null || true; fi
   set_env_key DISTORTION_BUFFER off
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
   pins[buffer]=""
@@ -2143,9 +2174,14 @@ buffer_start() {
   ok "buffer"
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
   pins[buffer]=$pin
-  write_pins pins
+  # Under the installer's offer `set -e` does not apply in here: the two writes are checked by hand. A pin without
+  # the setting turns nothing on.
+  if ! write_pins pins || ! buffer_save; then
+    load_pins
+    BUF_WHY="The settings could not be written in $DS_DIR (is the disk full?)."
+    return 1
+  fi
   load_pins
-  buffer_save
   render_all
   step "Starting"
   # The gateway first (it is pointed at the buffer), then the buffer on its own: nothing it does stops the gateway.
@@ -2178,7 +2214,7 @@ buffer_on() {
   prepare_dirs
   buffer_intro
   buffer_check 1 || die "$BUF_WHY"
-  if ! buffer_choose 1; then say "  Nothing was changed."; return 0; fi
+  buffer_choose 1
   buffer_start || die "$BUF_WHY"
 }
 
@@ -3009,7 +3045,7 @@ install_again() {
   ok "Configuration written; what changed was restarted"
   if wait_healthy 300; then ok "All services healthy"
   else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
-  buffer_offer || true
+  buffer_offer_safe
   cmd_status
   say ""
   say "  New images: distortion update    Commands: distortion help"
@@ -3058,11 +3094,12 @@ cmd_install() {
   first_pins
   render_all
   first_start
-  # Only now, with everything up: the memory that is left is measured, and nothing the buffer does stops the install.
-  buffer_offer || true
   history_log "installed"
   install_self
   install_timer
+  # Only now: with everything up the memory that is left is measured, and with the command and the nightly run in
+  # place an offer that is broken off (Ctrl-C during the disk's write test) leaves a server that is whole.
+  buffer_offer_safe
   public_checks
   reach_checks
   show_claim
