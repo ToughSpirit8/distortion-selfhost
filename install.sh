@@ -25,7 +25,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-25.4"
+SCRIPT_VERSION="2026-12-25.5"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -349,13 +349,16 @@ dc() {
 # left as it is.
 required_up() { DS_SKIP_OPTIONAL=1 dc up -d "$@"; }
 # optional_up: each optional part that can run is created and started on its own. 1 when one could not be, with
-# their names in OPTIONAL_FAILED; nothing else is changed.
+# their names in OPTIONAL_FAILED; nothing else is changed. A part that fails is tried once more after 5 s: one busy
+# moment of Docker must not turn it off until the next update.
 OPTIONAL_FAILED=()
 optional_up() {
   local c
   OPTIONAL_FAILED=()
   for c in "${OPTIONAL[@]}"; do
     comp_enabled "$c" || continue
+    if dc up -d --no-deps "$c" >/dev/null 2>&1; then continue; fi
+    sleep 5
     dc up -d --no-deps "$c" >/dev/null 2>&1 || OPTIONAL_FAILED+=("$c")
   done
   ((${#OPTIONAL_FAILED[@]} == 0))
@@ -2128,24 +2131,30 @@ buffer_show() {
   fi
 }
 
+# buffer_wipe: deletes what the buffer and the write test made in the buffer's folder (shares, .trash and
+# .buffer-probe.*) and nothing else: the folder may be a disk of its own that holds other files.
+buffer_wipe() {
+  local dir="${DS_DIR:?}/$BUFFER_DIR_NAME"
+  [[ -d $dir ]] || return 0
+  rm -rf -- "$dir/shares" "$dir/.trash" "$dir"/.buffer-probe.* 2>/dev/null || true
+}
+
 # buffer_tidy: what the buffer left on the disk is deleted once the feature is off. (The service empties its folder
 # only when it starts on it.)
 buffer_tidy() {
-  local dir="$DS_DIR/$BUFFER_DIR_NAME"
   if comp_wanted buffer; then return 0; fi
-  [[ -d $dir ]] || return 0
-  find "$dir" -mindepth 1 -delete 2>/dev/null || true
+  buffer_wipe
 }
 
 # buffer_remove: the container, what it held, the setting and the pin; then the gateway without the buffer. The
-# folder is emptied, not removed: it may be a disk of its own mounted there, which cannot be removed, and nothing
-# about the files may keep the setting from being turned off.
+# folder stays, without what the buffer held: it may be a disk of its own mounted there, which cannot be removed,
+# and nothing about the files may keep the setting from being turned off.
 buffer_remove() {
-  local c dir="${DS_DIR:?}/$BUFFER_DIR_NAME"
+  local c
   # shellcheck disable=SC2034 # read through write_pins' name reference
   local -A pins=()
   docker rm -f distortion-buffer >/dev/null 2>&1 || true
-  if [[ -d $dir ]]; then find "$dir" -mindepth 1 -delete 2>/dev/null || true; fi
+  buffer_wipe
   set_env_key DISTORTION_BUFFER off
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
   pins[buffer]=""
@@ -2161,17 +2170,32 @@ buffer_remove() {
 # setting is written only once the buffer can really run. The gateway restarts once. 0 when it is on. 1, with the
 # reason in BUF_WHY, when the image could not be found or downloaded (nothing was changed) or the buffer did not
 # start (it is removed again): the server runs as before either way.
+# A buffer that already has an image keeps it: changing the amount is not an update. Only a server without one (or
+# with one that failed here) looks for the newest.
 buffer_start() {
-  local pin c
+  local pin c newest
   # shellcheck disable=SC2034 # read through write_pins' name reference
   local -A pins=()
-  step "Downloading"
-  if ! pin=$(target_pin buffer 2>/dev/null); then BUF_WHY="Could not find $(comp_ref buffer). Nothing was changed."; return 1; fi
-  if quarantined "$pin"; then
-    BUF_WHY="The newest buffer image did not start on this server after an update; a newer one is needed. Nothing was changed."; return 1
+  pin=$(comp_pin buffer)
+  if [[ -n $pin ]] && ! quarantined "$pin"; then
+    # The image this server runs: downloaded only if Docker no longer has it.
+    if ! docker image inspect "$pin" >/dev/null 2>&1 && ! pull "$pin"; then
+      BUF_WHY="Could not download $pin. Nothing was changed."; return 1
+    fi
+  else
+    step "Downloading"
+    if ! pin=$(target_pin buffer 2>/dev/null); then BUF_WHY="Could not find $(comp_ref buffer). Nothing was changed."; return 1; fi
+    if quarantined "$pin"; then
+      BUF_WHY="The newest buffer image did not start on this server after an update; a newer one is needed. Nothing was changed."; return 1
+    fi
+    if ! pull "$pin"; then BUF_WHY="Could not download $pin. Nothing was changed."; return 1; fi
+    ok "buffer"
   fi
-  if ! pull "$pin"; then BUF_WHY="Could not download $pin. Nothing was changed."; return 1; fi
-  ok "buffer"
+  # The question and the download took time: a call that started since is not cut off by the gateway's restart.
+  if [[ $NOW == 0 ]] && livekit_busy; then
+    BUF_WHY="A call started meanwhile, and turning buffered streaming on restarts the gateway. Nothing was changed."
+    return 1
+  fi
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
   pins[buffer]=$pin
   # Under the installer's offer `set -e` does not apply in here: the two writes are checked by hand. A pin without
@@ -2200,7 +2224,13 @@ buffer_start() {
   if [[ $DISTORTION_TLS == external ]]; then
     warn "Your reverse proxy must accept request bodies of 16 MiB on $GATEWAY_DOMAIN (nginx: client_max_body_size 16m)."
   fi
-  say "  People are offered Buffered in the app once they sign in again or restart it."
+  # Only the buffer's image is chosen here; a gateway from before buffered streaming does not offer it. A lookup
+  # that fails says nothing more.
+  if newest=$(target_pin gateway 2>/dev/null) && [[ $newest != "$(comp_pin gateway)" ]]; then
+    warn "This server's gateway is not the newest: run 'sudo distortion update' so that it offers buffered streaming."
+  else
+    say "  People are offered Buffered in the app once they sign in again or restart it."
+  fi
 }
 
 # buffer_on: `distortion buffer on`. The operator typed it, so every refusal says why. Run where the feature is on,

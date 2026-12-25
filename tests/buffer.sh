@@ -503,15 +503,20 @@ rewrite_configuration 2>"$work/said" || fail "a buffer that cannot be started st
 if gateway_points_at_buffer; then fail "the gateway is pointed at a buffer that could not be started"; fi
 [[ $(grep -c '^1|up -d --remove-orphans$' "$work/dc") == 2 && $(grep -c 'could not be started' "$DS_DIR/state/history.log") == 1 ]] ||
   fail "the server's parts are started again without the buffer, and the history says why: $(cat "$work/dc")"
+[[ $(grep -c -- '--no-deps buffer$' "$work/dc") == 2 ]] || fail "a buffer that did not start was not tried once more before it was dropped: $(cat "$work/dc")"
 [[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk; off for now: it could not be started (distortion update tries again)" ]] ||
   fail "the status of a buffer that was dropped: $(buffer_status_line)"
 running on
-: >"$DS_DIR/$BUFFER_DIR_NAME/a-stream"
+# What the service keeps (shares, .trash), and a file that is not its own: the folder may be a disk with other files.
+mkdir -p "$DS_DIR/$BUFFER_DIR_NAME/shares" "$DS_DIR/$BUFFER_DIR_NAME/.trash"
+: >"$DS_DIR/$BUFFER_DIR_NAME/shares/a-stream"; : >"$DS_DIR/$BUFFER_DIR_NAME/.trash/old"; : >"$DS_DIR/$BUFFER_DIR_NAME/not-the-buffers"
 rewrite_configuration 2>/dev/null
-[[ $PIN_BUFFER == "$PIN_C" && -e $DS_DIR/$BUFFER_DIR_NAME/a-stream ]] || fail "a buffer that starts lost its pin or its files"
+[[ $PIN_BUFFER == "$PIN_C" && -e $DS_DIR/$BUFFER_DIR_NAME/shares/a-stream ]] || fail "a buffer that starts lost its pin or its files"
 set_env_key DISTORTION_BUFFER off
 rewrite_configuration 2>/dev/null
-[[ ! -e $DS_DIR/$BUFFER_DIR_NAME/a-stream ]] || fail "what the buffer held stays after it was turned off in .env"
+[[ $(ls -A "$DS_DIR/$BUFFER_DIR_NAME") == not-the-buffers ]] ||
+  fail "after it was turned off in .env: what the buffer held stays, or a file that is not its own went: $(ls -A "$DS_DIR/$BUFFER_DIR_NAME")"
+rm -f "$DS_DIR/$BUFFER_DIR_NAME/not-the-buffers"
 running on; T_REQUIRED_UP=0
 stopped rewrite_configuration
 [[ $STOPPED != 0 ]] || fail "the configuration went on although the server's own parts could not start"
@@ -540,6 +545,29 @@ running on; T_AVAIL=$((GIB))
 out=$( (BUFFER_GB=2; buffer_on; grep '^DISTORTION_BUFFER' "$DS_DIR/.env") 2>&1 ) || fail "'buffer on' run again failed: $out"
 [[ $out == *"DISTORTION_BUFFER_MB=2048"* && $out == *"DISTORTION_BUFFER_MEM_MB=819"* && $out == *"DISTORTION_BUFFER_QUEUE_MB=128"* && $out == *"DISTORTION_BUFFER=on"* ]] ||
   fail "'buffer on' run again: $out"
+# Run again it keeps the image it runs: a newer one is not looked for (here: one that failed on this server, and
+# then Docker Hub out of reach).
+running on; T_HUB=$PIN_D
+printf '%s\n' "$PIN_D" >"$DS_DIR/state/quarantine"
+out=$( (BUFFER_GB=3; buffer_on; cat "$DS_DIR/.env" "$DS_DIR/state/images.env") 2>&1 ) || fail "'buffer on' run again beside a newer image that failed here: $out"
+[[ $out == *"DISTORTION_BUFFER_MB=3072"* && $out == *"PIN_BUFFER=$PIN_C"* && $out != *"$PIN_D"* ]] || fail "changing the amount changed the image: $out"
+running on; T_PIN=0
+out=$( (BUFFER_GB=3; buffer_on; cat "$DS_DIR/.env" "$DS_DIR/state/images.env") 2>&1 ) || fail "'buffer on' run again without Docker Hub: $out"
+[[ $out == *"DISTORTION_BUFFER_MB=3072"* && $out == *"PIN_BUFFER=$PIN_C"* ]] || fail "changing the amount without Docker Hub: $out"
+# A call that starts while the question waits: nothing is written and the gateway is not restarted.
+running off
+buffer_check 1 2>/dev/null; buffer_choose 1 2>/dev/null
+T_BUSY=1
+if buffer_start 2>/dev/null; then fail "the buffer was turned on during a call that started at the question"; fi
+{ [[ $BUF_WHY == *"A call started meanwhile"* && ! -e $work/dc ]] && is_off && ! grep -q PIN_BUFFER "$DS_DIR/state/images.env"; } ||
+  fail "a call that started at the question: $BUF_WHY"
+# A gateway that is not the newest may be from before buffered streaming: it says so instead of promising the offer.
+running off
+out=$( (buffer_on) 2>&1 ) || fail "'buffer on' failed: $out"
+[[ $out == *"People are offered Buffered"* && $out != *"gateway is not the newest"* ]] || fail "'buffer on' beside the newest gateway: $out"
+running off; T_HUB_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:bb
+out=$( (buffer_on) 2>&1 ) || fail "'buffer on' beside an older gateway failed: $out"
+[[ $out == *"gateway is not the newest: run 'sudo distortion update'"* && $out != *"People are offered Buffered"* ]] || fail "'buffer on' beside an older gateway: $out"
 echo "PASS: 'buffer on' says why it refused, ends with the buffer off when it cannot be started, and run again changes the amount"
 
 # ---- the installer run again on an installed server
@@ -599,10 +627,13 @@ echo 'PASS: a rollback cannot leave the profile on without a pin, and keeps a bu
 
 # ---- `buffer off`
 running on
-mkdir "$DS_DIR/$BUFFER_DIR_NAME/s1"; : >"$DS_DIR/$BUFFER_DIR_NAME/s1/segment"; : >"$DS_DIR/$BUFFER_DIR_NAME/.trash"
+mkdir -p "$DS_DIR/$BUFFER_DIR_NAME/shares/s1" "$DS_DIR/$BUFFER_DIR_NAME/.trash/t1" "$DS_DIR/$BUFFER_DIR_NAME/.buffer-probe.left" "$DS_DIR/$BUFFER_DIR_NAME/lost+found"
+: >"$DS_DIR/$BUFFER_DIR_NAME/shares/s1/segment"; : >"$DS_DIR/$BUFFER_DIR_NAME/.buffer-probe.left/data"
 buffer_off 2>"$work/said" || fail "'buffer off' failed"
 { is_off && grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && ! grep -q PIN_BUFFER "$DS_DIR/state/images.env"; } || fail "'buffer off' left it on: $DISTORTION_BUFFER $PIN_BUFFER"
-[[ -d $DS_DIR/$BUFFER_DIR_NAME && -z $(ls -A "$DS_DIR/$BUFFER_DIR_NAME") ]] || fail "'buffer off' left what the buffer held: $(ls -A "$DS_DIR/$BUFFER_DIR_NAME")"
+# What the buffer and the write test made is gone; what is not theirs (a disk's lost+found) stays.
+[[ $(ls -A "$DS_DIR/$BUFFER_DIR_NAME") == "lost+found" ]] || fail "'buffer off' left what the buffer held, or deleted more: $(ls -A "$DS_DIR/$BUFFER_DIR_NAME")"
+rmdir "$DS_DIR/$BUFFER_DIR_NAME/lost+found"
 { said 'Buffered streaming is off; the buffer and what it held are removed' && grep -q 'buffered streaming off$' "$DS_DIR/state/history.log" &&
   grep -qx '1|up -d --remove-orphans' "$work/dc"; } || fail "'buffer off': $(cat "$work/said")"
 # It restarts the gateway: not during a call, unless --now.
@@ -616,19 +647,21 @@ is_off || fail "'buffer off --now' left it on"
 # removed, only emptied. Off must end off all the same, and a resumed install must go on.
 dir_name=$BUFFER_DIR_NAME
 BUFFER_DIR_NAME=$(realpath -m --relative-to="$DS_DIR" "$shm")
+find "$shm" -mindepth 1 -delete # what the write test's cases above left there
 running on
-: >"$shm/a-stream"
+mkdir -p "$shm/shares"; : >"$shm/shares/a-stream"; : >"$shm/not-the-buffers"
 stopped buffer_off
 [[ $STOPPED == 0 ]] || fail "'buffer off' stopped where the buffer's folder is a mount"
 { grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && ! grep -q PIN_BUFFER "$DS_DIR/state/images.env" && ! gateway_points_at_buffer &&
-  [[ -d $shm && -z $(ls -A "$shm") ]]; } || fail "'buffer off' on a mount left it half on: $(cat "$DS_DIR/.env") $(ls -A "$shm")"
+  [[ -d $shm && $(ls -A "$shm") == not-the-buffers ]]; } || fail "'buffer off' on a mount left it half on: $(cat "$DS_DIR/.env") $(ls -A "$shm")"
 running on; T_BUFFER_UP=0
-: >"$shm/a-stream"
+mkdir -p "$shm/shares"; : >"$shm/shares/a-stream"
 stopped first_start
 [[ $STOPPED == 0 ]] || fail "a buffer that cannot start stopped an install where its folder is a mount"
-{ grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && [[ -z $(ls -A "$shm") ]]; } || fail "a buffer that cannot start on a mount was left on"
+{ grep -qx 'DISTORTION_BUFFER=off' "$DS_DIR/.env" && [[ $(ls -A "$shm") == not-the-buffers ]]; } || fail "a buffer that cannot start on a mount was left on"
+rm -f "$shm/not-the-buffers"
 BUFFER_DIR_NAME=$dir_name
-echo "PASS: 'buffer off' removes the buffer and empties its folder, also where the folder is a mount that cannot be removed"
+echo "PASS: 'buffer off' removes the buffer and what it held, and nothing else in its folder, also where the folder is a mount that cannot be removed"
 
 # ---- the settings files are replaced only by one written in full
 running off
