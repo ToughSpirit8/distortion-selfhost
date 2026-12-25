@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2034,SC2329,SC2030,SC2031 # settings and stand-ins the loaded script reads; one case runs in a subshell
-# Buffered streaming: the verdict for each kind of server, the choices, and what is written for compose.
+# shellcheck disable=SC2034,SC2329,SC2030,SC2031 # settings and stand-ins the loaded script reads; some cases run in a subshell
+# Buffered streaming: which servers are offered it, the one question, the memory it gets, and what is written for
+# compose and shown by the status commands.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/buffer.sh
 set -Eeuo pipefail
@@ -15,6 +16,7 @@ source <(sed '$d' "$repo/install.sh")
 DS_DIR="$work/ds"
 mkdir -p "$DS_DIR/state" "$DS_DIR/$BUFFER_DIR_NAME"
 GIB=1048576 # in kB, the unit the checks read
+GATEWAY_DOMAIN=gateway.example.org LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org
 
 # ---- what reads the disk, as it is (the cases below replace these with a server they describe)
 eval "real_$(declare -f write_probe)"
@@ -41,286 +43,298 @@ echo 'PASS: an unreadable folder has no free space and stops nothing; an SD card
 
 # The server the checks see. Each case changes what it is about.
 server() {
-  T_TOTAL=$((8 * GIB)) T_AVAIL=$((6 * GIB)) T_SWAP=0 T_LIMIT="" T_VIRT=kvm T_FS=ext4 T_SRC=/dev/vda1 T_MMC=0
-  T_FREE=$((100 * GIB)) T_PROBE=180 T_CGROUP2=1 T_MEMORY=1 T_BUSY=0
-  T_PIN=1 T_HELD=0
-  DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_STREAMS=2 DISTORTION_BUFFER_KBPS=20000
+  T_AVAIL=$((6 * GIB)) T_LIMIT="" T_VIRT=kvm T_FS=ext4 T_SRC=/dev/vda1 T_MMC=0
+  T_FREE=$((100 * GIB)) T_PROBE=180 T_CGROUP2=1 T_BUSY=0 T_PIN=1 T_JSON=""
+  DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_MEM_MB="" DISTORTION_BUFFER_QUEUE_MB=""
   DISTORTION_TLS=caddy PIN_BUFFER=""
-  ASSUME_YES=1 HAVE_TTY=0
-  unset BUFFER BUFFER_MB BUFFER_STREAMS BUFFER_KBPS
+  ASSUME_YES=1 HAVE_TTY=0 NOW=0
+  unset BUFFER BUFFER_GB BUFFER_MEM_MB
   : >"$DS_DIR/.env"
   rm -f "$work/probed"
 }
-mem_kb() {
-  case $1 in
-    MemTotal) printf '%s' "$T_TOTAL" ;;
-    MemAvailable) printf '%s' "$T_AVAIL" ;;
-    SwapTotal) printf '%s' "$T_SWAP" ;;
-  esac
-}
+mem_kb() { if [[ $1 == MemAvailable ]]; then printf '%s' "$T_AVAIL"; else printf '0'; fi; }
 cgroup_mem_max() { printf '%s' "$T_LIMIT"; }
 cgroup_v2() { [[ $T_CGROUP2 == 1 ]]; }
-memory_controller() { [[ $T_MEMORY == 1 ]]; }
 virt_kind() { printf '%s' "$T_VIRT"; }
-cpu_count() { printf '2'; }
 dir_fs() { printf '%s' "$T_FS"; }
 dir_source() { printf '%s' "$T_SRC"; }
+dir_mount() { printf '/'; }
 dir_free_kb() { printf '%s' "$T_FREE"; }
-buffer_held_kb() { printf '%s' "$T_HELD"; }
 source_is_mmc() { [[ $T_MMC == 1 ]]; }
-source_rotational() { printf '0'; }
 write_probe() { : >"$work/probed"; printf '%s' "$T_PROBE"; }
 livekit_busy() { [[ $T_BUSY == 1 ]]; }
-detect_provider() { PROVIDER=aws; }
 swarm_listens() { return 0; }
 lock_or_die() { :; }
-buffer_pin() { [[ $T_PIN == 1 ]] && printf 'docker.io/toughspirit/distortion-buffer@sha256:cc'; }
+PIN_C=docker.io/toughspirit/distortion-buffer@sha256:cc
+target_pin() { [[ $T_PIN == 1 ]] && printf '%s' "$PIN_C"; }
+buffer_status_json() { printf '%s' "$T_JSON"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
-# The questions are answered by their defaults and the BUFFER* variables, as under --yes; the talk goes nowhere.
-check() { buffer_check "$@" 2>/dev/null; }
-choose_buffer() { buffer_prompt "$@" 2>"$work/said"; }
 said() { grep -qF -- "$1" "$work/said"; }
-# typed line…: the operator at a terminal, typing these lines (an empty one is Enter: the default)
+# typed line…: the operator at a terminal, typing these lines (an empty one is Enter: the proposal)
 typed() { ASSUME_YES=0 HAVE_TTY=1; printf '%s\n' "$@" >"$work/typed"; exec 3<"$work/typed"; }
 
-# ---- sizes
-[[ $(buffer_mb_for 1 20000 60) == 165 && $(buffer_mb_for 1 20000 600) == 1646 && $(buffer_mb_for 2 8000 300) == 659 ]] ||
-  fail "the MiB of a window"
-[[ $(buffer_window_for 1646 1 20000) == 600 && $(buffer_window_for 165 1 20000) == 60 && $(buffer_window_for 99999 1 20000) == 600 ]] ||
-  fail "the window of a budget"
-[[ $(buffer_window_for 164 1 20000) == 59 ]] || fail "a budget one MiB short is under a minute"
-[[ $(buffer_fit 330 20000) == 2 && $(buffer_fit 329 20000) == 1 && $(buffer_fit 164 20000) == 0 && $(buffer_fit 999999 500) == 64 ]] ||
-  fail "the shares a budget holds for a minute each"
-[[ $(buffer_size 768 2 20000) == 659 && $(buffer_size 99999 2 20000) == 3291 ]] || fail "the size of the longest window that fits"
-if buffer_size 329 2 20000 >/dev/null; then fail "a size was found for a budget under one minute"; fi
-echo 'PASS: a window costs cap x 1.15, and a budget gives back the window and the shares it was sized for'
+# docker compose: the first step (the parts every server runs) and the buffer's own are told apart, and fail on demand.
+dc() {
+  printf '%s|%s\n' "${DS_SKIP_OPTIONAL:-0}" "$*" >>"$work/dc"
+  if [[ ${DS_SKIP_OPTIONAL:-0} == 1 ]]; then [[ $T_REQUIRED_UP == 1 ]]; return; fi
+  if [[ $* == *"--no-deps buffer"* ]]; then [[ $T_BUFFER_UP == 1 ]]; return; fi
+}
+# The buffer's container is there and runs; whether it is healthy is container_ok's.
+docker() { if [[ ${1:-} == inspect ]]; then echo running; fi; }
+sleep() { :; }
+pull() { :; }
+container_ok() { [[ $1 != distortion-buffer || $T_BUFFER_OK == 1 ]]; }
+wait_healthy() { :; }
+open_swarm_port() { :; }
+install_timer() { :; }
+install_self() { echo self >>"$work/dc"; }
+cmd_status() { :; }
+# running on|off: a server that runs, with buffered streaming on (4 GiB of disk, 1280 MiB of memory) or without it
+running() {
+  server
+  T_REQUIRED_UP=1 T_BUFFER_UP=1 T_BUFFER_OK=1
+  printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
+  if [[ $1 == on ]]; then
+    printf '%s\n' "PIN_BUFFER=$PIN_C" >>"$DS_DIR/state/images.env"
+    set_env_key DISTORTION_BUFFER_MB 4096; set_env_key DISTORTION_BUFFER_MEM_MB 1280
+    set_env_key DISTORTION_BUFFER_QUEUE_MB 128; set_env_key DISTORTION_BUFFER on
+  fi
+  load_pins
+  render_all
+  mkdir -p "$DS_DIR/$BUFFER_DIR_NAME"
+  rm -f "$work/dc" "$DS_DIR/state/history.log" "$DS_DIR/state/quarantine" "$DS_DIR/state/buffer-does-not-fit"
+}
+gateway_points_at_buffer() { grep -q BufferedShare "$DS_DIR/compose.yml"; }
+is_off() { [[ $DISTORTION_BUFFER == off && -z $PIN_BUFFER ]] && ! gateway_points_at_buffer; }
+# stopped command…: runs it as the script does, where a step that fails ends the run; STOPPED is its status.
+# (Called on a line of its own: inside `if` the shell would not let a failing step end it.)
+stopped() { set +e; (set -e; "$@") >/dev/null 2>&1; STOPPED=$?; set -e; }
+# The reserve of a server with nothing on it yet: 2 GiB, 0.5 GiB for the next copy of the data, 4 GiB of chat files
+# and 1 GiB of client mirror still to fill.
+RESERVE=$((GIB * 15 / 2))
 
-# ---- disk
+# ---- the arithmetic the qualification stands on
+# 30 Mbit/s = 3 750 000 B/s; x 1.15; x 60 s x 3 streams = 776 250 000 B, which 1 GiB holds.
+((30000 * 125 * 115 * 60 * 3 / 100 == 776250000 && 776250000 <= 1073741824)) || fail "one minute of three streams does not fit 1 GiB"
+[[ "$(mb_text 512) $(mb_text 1280) $(bytes_text 1288490189) $(bytes_text 104857600)" == "512 MiB 1.2 GiB 1.2 GiB 100 MiB" ]] || fail "sizes as text"
+[[ "$(span_text 45) $(span_text 200) $(span_text 7500)" == "45 s 3 min 2 h 5 min" ]] || fail "lengths as text"
+echo 'PASS: 1 GiB holds one minute of three streams at 30 Mbit/s'
+
+# ---- the disk: free space, the reserve, the proposal
 server
-check 1 1
-# Fresh install: 2 GiB + 4 GiB of chat files + 1 GiB of mirror + 0.5 GiB for one next copy are kept; half of the rest.
-[[ $BUF_DISK_MB == $(((100 * 1024 - 7680) / 2)) && -z $BUF_DISK_WHY && $BUF_PROBE == 180 ]] || fail "disk on a roomy server: $BUF_DISK_MB $BUF_DISK_WHY"
-BUFFER=disk choose_buffer 1
-[[ $BUF_MODE == disk && $BUF_MB == 3291 && $BUF_STREAMS == 2 && $BUF_KBPS == 20000 ]] ||
-  fail "two shares and the longest window are the default: $BUF_MODE $BUF_STREAMS $BUF_MB"
-said '2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GiB of disk.' ||
-  fail "how far back two shares go and the disk it takes: $(cat "$work/said")"
-BUFFER=disk BUFFER_STREAMS=1 choose_buffer 1
-[[ $BUF_MB == 1646 && $BUF_STREAMS == 1 ]] || fail "one share: $BUF_STREAMS $BUF_MB"
-said '1 share at once, up to 20000 kbit/s each: viewers can go back 10 min. That takes 1.6 GiB of disk.' || fail "the line for one share"
-server; T_FREE=$((9 * GIB))
-check 1 1
-[[ $BUF_DISK_MB == 768 ]] || fail "9 GiB free leave 768 MiB, got $BUF_DISK_MB"
-BUFFER=disk choose_buffer 1
-[[ $BUF_STREAMS == 2 && $BUF_MB == 659 ]] || fail "768 MiB hold 2 minutes of two shares, got $BUF_STREAMS in $BUF_MB MiB"
-said 'viewers can go back 2 min in each. That takes 659 MiB of disk.' || fail "the line for 768 MiB"
-BUFFER=disk BUFFER_STREAMS=2 BUFFER_KBPS=8000 choose_buffer 1
-[[ $BUF_MB == 659 && $BUF_STREAMS == 2 && $BUF_KBPS == 8000 ]] || fail "two shares at 8 Mbit/s: $BUF_MB MiB"
-said 'viewers can go back 5 min in each.' || fail "two shares at 8 Mbit/s go back 5 minutes"
-BUFFER=disk BUFFER_STREAMS=4 choose_buffer 1
-[[ $BUF_STREAMS == 4 && $BUF_MB == 659 ]] || fail "four shares get a minute each: $BUF_STREAMS $BUF_MB"
-said 'viewers can go back 1 min in each.' || fail "four shares go back one minute"
-BUFFER=disk BUFFER_MB=500 choose_buffer 1
-[[ $BUF_MB == 500 && $BUF_STREAMS == 2 ]] || fail "BUFFER_MB gives the budget: $BUF_MB"
-{ [[ $(grep -c 'viewers can go back 91 s in each. That takes 500 MiB of disk.' "$work/said") == 2 ]] && ! said '659 MiB of disk'; } ||
-  fail "the offer and the last summary both follow BUFFER_MB: $(cat "$work/said")"
-BUFFER=disk BUFFER_STREAMS=1 BUFFER_MB=760 choose_buffer 1
-[[ $BUF_MB == 760 && $BUF_STREAMS == 1 ]] || fail "a budget between two windows is kept: $BUF_MB"
-if (BUFFER=disk BUFFER_MB=300 choose_buffer 1); then fail "a budget under one minute of two shares was taken"; fi
-if (BUFFER=disk BUFFER_MB=900 choose_buffer 1); then fail "a budget above what the server has was taken"; fi
-if (BUFFER=disk BUFFER_MB=12x choose_buffer 1); then fail "BUFFER_MB=12x was taken"; fi
-# More than ten minutes' worth is never used by the service: it is lowered to that, and said.
+buffer_check 1 2>/dev/null || fail "a roomy server was refused: $BUF_WHY"
+[[ $BUF_FREE_GB == 92 && $BUF_MOUNT == / && -e $work/probed ]] || fail "100 GiB free less the 7.5 GiB reserve are 92 whole GiB, got $BUF_FREE_GB on $BUF_MOUNT"
+buffer_choose 0 2>"$work/said" || fail "the default was not taken"
+[[ $BUF_GB == 46 ]] || fail "the proposal is half of what is free, got $BUF_GB"
+said 'Buffered streams are kept on / (92 GiB free). How much of it may they use, in GiB?: 46' || fail "the question names the mount and the free space: $(cat "$work/said")"
+[[ $(grep -c . "$work/said") == 1 ]] || fail "more than the one question was asked: $(cat "$work/said")"
+# 1.9 GiB free: qualified, the proposal is 1 (half of it is under 1), and 1 is the only answer.
+server; T_FREE=$((RESERVE + GIB * 19 / 10))
+buffer_check 1 2>/dev/null || fail "1.9 GiB free does not qualify: $BUF_WHY"
+buffer_choose 0 2>/dev/null
+[[ $BUF_FREE_GB == 1 && $BUF_GB == 1 ]] || fail "1.9 GiB free: $BUF_FREE_GB free, proposal $BUF_GB"
+BUFFER_GB=1 buffer_choose 0 2>/dev/null || fail "1 GiB was not accepted where 1.9 GiB are free"
+if BUFFER_GB=2 buffer_choose 0 2>"$work/said"; then fail "2 GiB were taken where 1.9 GiB are free"; fi
+said "BUFFER_GB is a whole number of GiB from 1 to 1 (what is free on /), not '2'. Buffered streaming stays off." || fail "why BUFFER_GB=2 was refused: $(cat "$work/said")"
+# Exactly 1 GiB free qualifies; one kB under it does not, with the sentence as it is written.
+server; T_FREE=$((RESERVE + GIB))
+buffer_check 1 2>/dev/null || fail "1 GiB free does not qualify"
+server; T_FREE=$((RESERVE + GIB - 1))
+if buffer_check 1 2>/dev/null; then fail "under 1 GiB free qualified"; fi
+[[ $BUF_SILENT == 0 && ! -e $work/probed && $BUF_WHY == "This server is not qualified for buffered streaming: it does not have enough free disk space. Free some space and run the installer again to add buffered streaming." ]] ||
+  fail "the refusal under 1 GiB: $BUF_WHY"
+# BUFFER_GB: any whole number from 1 to what is free, and nothing else; never before the server was checked.
 server
-check 1 1
-BUFFER=disk BUFFER_MB=9000 choose_buffer 1
-[[ $BUF_MB == 3291 && $BUF_STREAMS == 2 ]] || fail "BUFFER_MB above ten minutes' worth: $BUF_MB"
-[[ $(grep -c 'BUFFER_MB=9000 is more than the 10 minutes back viewers can go at most; the buffer gets 3.2 GiB.' "$work/said") == 1 ]] ||
-  fail "the note for a budget above ten minutes' worth, once: $(cat "$work/said")"
-server; T_FREE=$((9 * GIB))
-check 1 1
-if (BUFFER=disk BUFFER_STREAMS=5 choose_buffer 1); then fail "more shares than fit were taken"; fi
-if BUFFER=disk BUFFER_STREAMS=5 choose_buffer 0; then fail "the installer took more shares than fit"; fi
-if BUFFER=sideways choose_buffer 0; then fail "the installer took BUFFER=sideways"; fi
-echo 'PASS: disk mode gets half of the free space above the reserve; two shares by default, and how far back they go is computed and said'
+BUFFER_GB=92 buffer_choose 0 2>/dev/null && fail "an amount was taken before the server was checked"
+buffer_check 0 2>/dev/null
+for gb in 1 46 92; do BUFFER_GB=$gb buffer_choose 0 2>/dev/null && [[ $BUF_GB == "$gb" ]] || fail "BUFFER_GB=$gb of 92"; done
+for gb in 0 93 1.5 x -1 ' 4' 4g; do
+  if BUFFER_GB=$gb buffer_choose 0 2>/dev/null; then fail "BUFFER_GB='$gb' was taken"; fi
+done
+if (BUFFER_GB=93 buffer_choose 1) 2>/dev/null; then fail "'buffer on' went on with BUFFER_GB out of range"; fi
+echo 'PASS: free space is what is free above the reserve in whole GiB; qualified at 1 GiB, refused under it with the exact sentence; the proposal is max(1, half)'
 
-# ---- memory
-server; T_MMC=1
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 1792 ]] || fail "fresh install, 8 GiB: a quarter of 7 GiB, got $BUF_RAM_MB"
-BUFFER=ram choose_buffer 1
-[[ $BUF_MODE == ram && $BUF_STREAMS == 2 && $BUF_MB == 1646 ]] || fail "memory mode on 8 GiB: $BUF_MODE $BUF_STREAMS $BUF_MB"
-said '2 shares at once, up to 20000 kbit/s each: viewers can go back 5 min in each. That takes up to 1.7 GiB of memory.' ||
-  fail "how far back two shares go and the memory it takes: $(cat "$work/said")"
-if (BUFFER=disk choose_buffer 1); then fail "disk was taken on an SD card"; fi
-server; T_MMC=1; T_AVAIL=$((2 * GIB))
-check 1 0
-[[ $BUF_RAM_MB == 512 ]] || fail "running server: a quarter of what is available, got $BUF_RAM_MB"
-choose_buffer 1
-[[ $BUF_MODE == ram && $BUF_STREAMS == 2 && $BUF_MB == 330 ]] || fail "512 MiB of memory hold a minute of two shares: $BUF_MODE $BUF_MB"
-server; T_MMC=1; T_TOTAL=$((16 * GIB)); T_LIMIT=$((3 * GIB))
-check 1 1
-[[ $BUF_RAM_MB == 512 ]] || fail "a container's own limit counts, not the host's memory: $BUF_RAM_MB"
-server; T_MMC=1; T_AVAIL=$((GIB * 6 / 10))
-check 1 0
-[[ $BUF_RAM_MB == 0 && $BUF_RAM_WHY == *"leaving 512 MiB"* ]] || fail "512 MB must stay free: $BUF_RAM_MB"
-echo 'PASS: memory mode gets a quarter of the memory counted on (the total less 1 GiB when fresh), leaving 512 MiB'
+# ---- the answers at a terminal
+server; buffer_check 0
+typed ''
+buffer_choose 0 2>"$work/said" || fail "Enter was not taken"
+{ [[ $BUF_GB == 46 ]] && said 'Answer 0 to leave buffered streaming off.'; } || fail "Enter takes the proposal: $BUF_GB"
+typed x 200 10
+buffer_choose 0 2>"$work/said" || fail "a good answer after two bad ones was not taken"
+[[ $BUF_GB == 10 && $(grep -c 'The amount is a whole number of GiB from 1 to 92.' "$work/said") == 2 ]] || fail "asked again after an answer that does not fit: $BUF_GB"
+typed 0
+if buffer_choose 0 2>/dev/null; then fail "0 turned it on"; fi
+[[ -z $BUF_WHY ]] || fail "declining is not a refusal: $BUF_WHY"
+echo 'PASS: at a terminal Enter takes the proposal, an answer out of range is asked again, and 0 declines'
 
-# ---- two shares do not fit
-# 2 GiB of memory and a small disk: 256 MiB in memory, which holds one minute of one share (165 MiB), not of two (330).
-server; T_FREE=$((7 * GIB)); T_TOTAL=$((2 * GIB))
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 256 ]] || fail "2 GiB fresh: a quarter of 1 GiB, got $BUF_RAM_MB"
-choose_buffer 0 || fail "a server that holds one share was not offered it"
-[[ $BUF_MODE == ram && $BUF_STREAMS == 1 && $BUF_MB == 165 ]] || fail "the most that fits is one share: $BUF_STREAMS $BUF_MB"
-said 'One minute of each of 2 shares at 20000 kbit/s takes 330 MiB; this server has 256 MiB of memory for the buffer, which holds 1 at once.' ||
-  fail "why fewer than two are offered: $(cat "$work/said")"
-said '1 share at once, up to 20000 kbit/s each: viewers can go back 1 min. That takes up to 293 MiB of memory.' || fail "the line for one share in memory"
-if BUFFER_STREAMS=2 choose_buffer 0; then fail "two shares asked for outright were taken where one fits"; fi
-said 'BUFFER_STREAMS=2 does not fit.' || fail "why BUFFER_STREAMS=2 was refused"
-# At a terminal: Enter turns it on, 2 is typed for the shares, it is refused with the reason, Enter takes the 1 offered.
-typed '' 2 '' '' '' ''
-choose_buffer 0 || fail "the operator's answers were not taken"
-[[ $BUF_STREAMS == 1 && $BUF_MB == 165 && $(grep -c 'which holds 1 at once' "$work/said") == 2 ]] ||
-  fail "typing 2 where 1 fits: $BUF_STREAMS $BUF_MB"
-echo 'PASS: where two shares do not get a minute each, the most that do are offered, with the reason'
+# ---- memory: measured after the stack is up, never asked
+# unused, dedicated -> limit, queue, the line under 640 MiB (the table of the design, row by row)
+row() {
+  buffer_memory "$1" "$2" "${6:-}"
+  [[ "$BUF_MEM_MB $BUF_QUEUE_MB $BUF_MEM_LOW" == "$3 $4 $5" ]] || fail "memory for $1 MiB unused, $2 MiB dedicated${6:+, $6 given}: limit $BUF_MEM_MB, queue $BUF_QUEUE_MB, line $BUF_MEM_LOW"
+}
+row 4096 1024 1280 128 0
+row 4096 8192 3276 128 0
+row 800 4096 640 128 0
+row 799 4096 639 128 1
+row 400 4096 320 80 1
+row 200 4096 256 40 1
+row 100 4096 256 32 1
+# BUFFER_MEM_MB stands in for the 80 %; the rest follows in the same way.
+row 100 4096 512 128 1 512
+row 8000 1024 1280 128 0 2000
+row 8000 4096 256 64 1 256
+server; T_AVAIL=$((16 * GIB)); T_LIMIT=$((3 * GIB))
+[[ $(buffer_avail_mb) == 3072 ]] || fail "a container's own limit counts, not the host's memory: $(buffer_avail_mb)"
+T_LIMIT=$((32 * GIB))
+[[ $(buffer_avail_mb) == 16384 ]] || fail "a limit above what is unused changes nothing"
+server; T_AVAIL=$((400 * 1024)); buffer_check 0
+BUFFER_GB=4 buffer_choose 0 2>"$work/said" || fail "little memory refused the feature"
+{ [[ "$BUF_MEM_MB $BUF_QUEUE_MB" == "320 80" ]] && said 'Little memory is free, so buffered streams will mostly be read from disk and may skip when the disk is slow.'; } ||
+  fail "400 MiB unused: $BUF_MEM_MB $BUF_QUEUE_MB $(cat "$work/said")"
+T_AVAIL=$((800 * 1024))
+BUFFER_GB=4 buffer_choose 0 2>"$work/said"
+{ [[ "$BUF_MEM_MB $BUF_QUEUE_MB" == "640 128" ]] && ! said 'Little memory'; } || fail "800 MiB unused: $BUF_MEM_MB $BUF_QUEUE_MB"
+BUFFER_GB=4 BUFFER_MEM_MB=1000 buffer_choose 0 2>/dev/null
+[[ "$BUF_MEM_MB $BUF_QUEUE_MB" == "1000 128" ]] || fail "BUFFER_MEM_MB=1000: $BUF_MEM_MB $BUF_QUEUE_MB"
+for mem in 255 0 x 1.5; do
+  if BUFFER_GB=4 BUFFER_MEM_MB=$mem buffer_choose 0 2>"$work/said"; then fail "BUFFER_MEM_MB=$mem was taken"; fi
+  said "BUFFER_MEM_MB is a number of MiB, 256 or more, not '$mem'." || fail "why BUFFER_MEM_MB=$mem was refused"
+done
+echo 'PASS: the memory limit is 80 % of what is unused, at most the disk + 256 MiB and never under 256; the queue is a quarter, 32 to 128; one line under 640 MiB'
 
-# ---- refusals
-server; T_MMC=1; T_SRC=/dev/mmcblk0p2
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_DISK_WHY == *"SD card"* && ! -e $work/probed ]] || fail "SD card: $BUF_DISK_WHY"
-echo 'PASS: refused on an SD card or eMMC, without the write test'
-
-server; T_PROBE=12
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_DISK_WHY == *"12 MB/s"* && -e $work/probed ]] || fail "slow disk: $BUF_DISK_WHY"
-server; T_BUSY=1
-check 1 0
-[[ $BUF_DISK_MB == 0 && $BUF_DISK_WHY == *"call is live"* && ! -e $work/probed ]] || fail "the write test ran during a call"
-server
-check 0 0
-[[ $BUF_DISK_MB -gt 0 && ! -e $work/probed ]] || fail "the cheap check ran the write test"
-echo 'PASS: refused under 20 MB/s; the write test never runs during a call or in the nightly check'
-
-server; T_FS=nfs4
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_DISK_WHY == *nfs4* && ! -e $work/probed ]] || fail "network filesystem: $BUF_DISK_WHY"
-server; T_FS=fuse.sshfs
-check 1 1
-[[ $BUF_DISK_MB == 0 ]] || fail "FUSE filesystem"
-echo 'PASS: refused on a network or FUSE filesystem'
-
-server; T_VIRT=lxc
-check 1 1
-[[ $BUF_RAM_MB == 0 && $BUF_RAM_WHY == *container* && $BUF_DISK_MB -gt 0 ]] || fail "LXC: $BUF_RAM_WHY / $BUF_DISK_MB"
-server; T_VIRT=openvz
-check 1 1
-[[ $BUF_RAM_MB == 0 ]] || fail "OpenVZ"
-echo 'PASS: memory mode is refused in an LXC or OpenVZ container; disk mode is not'
-
-# A 10 GB disk: about 7 GiB are free once the system and Docker are on it.
-server; T_FREE=$((7 * GIB)); T_TOTAL=$((2 * GIB))
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_DISK_WHY == *"one minute"* && ! -e $work/probed ]] || fail "small disk: $BUF_DISK_MB $BUF_DISK_WHY"
-server; T_FREE=$((7 * GIB)); T_TOTAL=$((GIB * 3 / 2))
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 0 ]] || fail "a small server got a mode: $BUF_DISK_MB $BUF_RAM_MB"
-if choose_buffer 0; then fail "the installer offered a server that fits neither mode"; fi
-if (choose_buffer 1); then fail "'buffer on' went on with a server that fits neither mode"; fi
-echo 'PASS: a small disk on a fresh install gets no disk mode; a server that fits neither is not supported'
-
-server; T_MEMORY=0; T_SWAP=$((GIB / 10))
-check 1 1
-[[ $BUF_RAM_MB == 0 && $BUF_RAM_WHY == *"memory controller"* && $BUF_HINT == *cgroup_enable=memory* ]] || fail "memory controller off: $BUF_RAM_WHY"
-server; T_MEMORY=0
-check 1 1
-[[ $BUF_RAM_MB -gt 0 ]] || fail "without swap the memory disk's own size bounds it"
-server; T_CGROUP2=0
-check 1 1
-[[ $BUF_DISK_MB == 0 && $BUF_RAM_MB == 0 && $BUF_DISK_WHY == *"cgroup v1"* && ! -e $work/probed ]] || fail "cgroup v1"
-echo 'PASS: memory mode is refused with the memory controller off and swap on; cgroup v1 gets neither mode'
+# ---- refusals: which the offer says nothing about, which get one line; `buffer on` says every one
+# refused silent text: the server described is refused, with that word in the reason
+refused() {
+  if buffer_check 1 2>/dev/null; then fail "not refused: $2"; fi
+  [[ $BUF_SILENT == "$1" && $BUF_WHY == *"$2"* ]] || fail "refusal '$2': silent $BUF_SILENT, $BUF_WHY"
+}
+server; T_MMC=1; T_SRC=/dev/mmcblk0p2; refused 1 "SD card"
+[[ ! -e $work/probed ]] || fail "the write test ran on an SD card"
+server; T_FS=nfs4; refused 1 nfs4
+server; T_FS=fuse.sshfs; refused 1 fuse.sshfs
+server; T_FS=tmpfs; refused 1 tmpfs
+[[ ! -e $work/probed ]] || fail "the write test ran on a memory filesystem"
+server; T_PROBE=19; refused 1 "19 MB/s"
+[[ -e $work/probed ]] || fail "the slow disk was not measured"
+server; T_PROBE=20; buffer_check 1 2>/dev/null || fail "20 MB/s were refused"
+server; T_PROBE=""; refused 1 "could not run"
+server; T_CGROUP2=0; refused 0 "cgroup v1"
+server; T_VIRT=lxc; refused 0 "container (lxc)"
+server; T_VIRT=openvz; refused 0 "container (openvz)"
+server; T_BUSY=1; refused 0 "A call is live"
+[[ ! -e $work/probed ]] || fail "the write test ran during a call"
+server; T_BUSY=1; buffer_check 0 2>/dev/null || fail "the cheap check minds a call"
+[[ ! -e $work/probed ]] || fail "the cheap check ran the write test"
+echo 'PASS: an SD card, a network, FUSE or memory filesystem and a disk under 20 MB/s are refused; so are cgroup v1, OpenVZ, LXC and a live call, and the write test never runs during one'
 
 # ---- the installer's offer
-# At a terminal, Enter on every question: on, on disk, two shares, the longest window.
-server; typed '' '' '' '' ''
-buffer_offer 2>"$work/said"
-[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_STREAMS == 2 && $DISTORTION_BUFFER_MB == 3291 && -e $work/probed ]] ||
-  fail "Enter on every question: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB"
-[[ $(grep -c '2 shares at once, up to 20000 kbit/s each: viewers can go back 10 min in each. That takes 3.2 GiB of disk.' "$work/said") == 2 ]] ||
-  fail "what it takes is shown with the offer and again before the last question: $(cat "$work/said")"
-[[ $(grep -cx 'DISTORTION_BUFFER=disk\|DISTORTION_BUFFER_MB=3291\|DISTORTION_BUFFER_STREAMS=2\|DISTORTION_BUFFER_KBPS=20000' "$DS_DIR/.env") == 4 ]] ||
+# Unattended (--yes): a server that qualifies gets it, with the proposal.
+running off
+buffer_offer 2>"$work/said" || fail "the offer stopped the install"
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == $((46 * 1024)) && $DISTORTION_BUFFER_MEM_MB == 4915 && $DISTORTION_BUFFER_QUEUE_MB == 128 && $PIN_BUFFER == "$PIN_C" ]] ||
+  fail "--yes: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB $DISTORTION_BUFFER_MEM_MB $DISTORTION_BUFFER_QUEUE_MB $PIN_BUFFER"
+[[ $(grep -cx "DISTORTION_BUFFER=on\|DISTORTION_BUFFER_MB=$((46 * 1024))\|DISTORTION_BUFFER_MEM_MB=4915\|DISTORTION_BUFFER_QUEUE_MB=128" "$DS_DIR/.env") == 4 ]] ||
   fail "the choice is not in .env: $(cat "$DS_DIR/.env")"
-# The operator chooses memory and three shares.
-server; typed y 2 3 '' y
+gateway_points_at_buffer || fail "the gateway is not pointed at the buffer that was turned on"
+said 'This server stores only encrypted pieces it does not hold the key to' || fail "the offer does not say what the server stores"
+said "Buffered streaming is on: 46 GiB of disk in $DS_DIR/data/buffer, up to 4.7 GiB of memory." || fail "the summary line: $(cat "$work/said")"
+for gone in streams\ at\ once shares kbit window 'In memory' 'On disk' 'Use these settings' 'Turn buffered streaming on?' 'cannot fetch'; do
+  if said "$gone"; then fail "the offer still speaks of '$gone': $(cat "$work/said")"; fi
+done
+# A limit under 1 GiB is not printed as 0 GiB.
+running off; T_AVAIL=$((400 * 1024))
+BUFFER_GB=4 buffer_offer 2>"$work/said"
+said "Buffered streaming is on: 4 GiB of disk in $DS_DIR/data/buffer, up to 320 MiB of memory." || fail "the summary with little memory: $(cat "$work/said")"
+# BUFFER_GB and BUFFER_MEM_MB give the answers outright.
+running off
+BUFFER=on BUFFER_GB=8 BUFFER_MEM_MB=700 buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == 8192 && $DISTORTION_BUFFER_MEM_MB == 700 && $DISTORTION_BUFFER_QUEUE_MB == 128 ]] ||
+  fail "BUFFER_GB and BUFFER_MEM_MB: $DISTORTION_BUFFER_MB $DISTORTION_BUFFER_MEM_MB $DISTORTION_BUFFER_QUEUE_MB"
+# At a terminal: Enter takes the proposal, 0 declines.
+running off; typed ''
+buffer_offer 2>/dev/null
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == $((46 * 1024)) ]] || fail "Enter at the question: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB"
+running off; typed 0
 buffer_offer 2>"$work/said"
-[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_STREAMS == 3 && $DISTORTION_BUFFER_MB == 988 ]] ||
-  fail "memory and three shares: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB"
-said '3 shares at once, up to 20000 kbit/s each: viewers can go back 2 min in each. That takes up to 1 GiB of memory.' ||
-  fail "the line for three shares in memory: $(cat "$work/said")"
-server; typed n
-buffer_offer 2>"$work/said"
-[[ $DISTORTION_BUFFER == off ]] || fail "the operator said no and it is on"
-said 'That takes 3.2 GiB of disk.' || fail "what it takes was not shown before the question"
-echo 'PASS: the offer shows what it takes, yes is its default, and the operator chooses the shares'
+{ is_off && said "Off. 'sudo distortion buffer on' checks this server and turns it on later." && [[ ! -e $work/dc ]]; } || fail "0 at the question: $DISTORTION_BUFFER"
+# BUFFER=off declines in one line, before anything is tested; a word that is neither is off too.
+running off
+BUFFER=off buffer_offer 2>"$work/said"
+{ is_off && [[ ! -e $work/probed && $(grep -c . "$work/said") == 2 ]]; } || fail "BUFFER=off: $(cat "$work/said")"
+running off
+BUFFER=disk buffer_offer 2>"$work/said" || fail "BUFFER=disk stopped the install"
+{ is_off && said "BUFFER is on or off, not 'disk'."; } || fail "BUFFER=disk: $(cat "$work/said")"
+# A wish that does not fit leaves it off, with the reason, and the install goes on.
+running off
+BUFFER_GB=500 buffer_offer 2>"$work/said" || fail "BUFFER_GB out of range stopped the install"
+{ is_off && said "BUFFER_GB is a whole number of GiB from 1 to 92" && [[ ! -e $work/dc ]]; } || fail "BUFFER_GB=500: $(cat "$work/said")"
+echo 'PASS: --yes turns it on with half of the free disk; BUFFER_GB and BUFFER_MEM_MB answer outright; BUFFER=off, 0 and a wish that does not fit leave it off'
 
-# Unattended (--yes): the same default.
-server
-buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_STREAMS == 2 && $DISTORTION_BUFFER_MB == 3291 ]] ||
-  fail "--yes without BUFFER: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB"
-server; T_MMC=1
-buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_MB == 1646 ]] || fail "--yes where only memory passes: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB"
-server
-BUFFER=off buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == off && ! -e $work/probed ]] || fail "BUFFER=off was not kept, or the server was tested for nothing"
-server
-BUFFER=ram BUFFER_STREAMS=1 BUFFER_KBPS=8000 BUFFER_MB=400 buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_MB == 400 && $DISTORTION_BUFFER_STREAMS == 1 && $DISTORTION_BUFFER_KBPS == 8000 ]] ||
-  fail "BUFFER, BUFFER_STREAMS, BUFFER_KBPS and BUFFER_MB under --yes"
-out=$(buffer_costs disk 1646 1 20000 2>&1)
-[[ $out == *"216 GB a day"* && $out == *"36 GB at 4 hours"* && $out == *"up to 9 GB per hour at 20 Mbit/s"* && $out == *"AWS"* && $out == *"at most 8 of one share"* ]] ||
-  fail "what it takes: $out"
-out=$(buffer_costs ram 330 1 8000 2>&1)
-[[ $out == *"3.6 GB per hour at 8 Mbit/s"* && $out != *"GB a day"* ]] || fail "what memory mode takes: $out"
-server; T_MMC=1; T_VIRT=lxc
-BUFFER=disk buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == off ]] || fail "an install that cannot have the feature must go on without it"
-server; T_MMC=1; T_VIRT=lxc
-buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == off ]] || fail "--yes turned the feature on where the server does not pass"
-server
-BUFFER=sideways buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == off ]] || fail "BUFFER=sideways stopped the install or turned the feature on"
-echo 'PASS: under --yes a server that passes gets it with the defaults, BUFFER=off declines, and a wish that does not fit never stops the install'
+# A disk that streams do not belong on: no offer, and not a word.
+for bad in T_MMC=1 T_FS=nfs4 T_FS=fuse.sshfs T_FS=tmpfs T_PROBE=12 T_PROBE=; do
+  running off; declare "$bad"
+  buffer_offer 2>"$work/said" || fail "$bad stopped the install"
+  { is_off && [[ ! -s $work/said && ! -e $work/dc ]]; } || fail "$bad: the offer is not silent: $(cat "$work/said")"
+  # The operator who asks is told why.
+  if out=$( (buffer_on) 2>&1 ); then fail "$bad: 'buffer on' went on"; fi
+  [[ $out == *"Error: "* && $out != *"not qualified"* ]] || fail "$bad: 'buffer on' does not say why: $out"
+done
+running off; T_PROBE=12
+out=$( (buffer_on) 2>&1 ) || true
+[[ $out == *"The disk took 12 MB/s in the write test; 20 MB/s are needed."* ]] || fail "'buffer on' on a slow disk: $out"
+# The other refusals: one line under the heading, and no question.
+one_line() {
+  buffer_offer 2>"$work/said" || fail "$1 stopped the install"
+  { is_off && [[ $(grep -c . "$work/said") == 2 && ! -e $work/dc ]] && said "$1"; } || fail "one line for '$1': $(cat "$work/said")"
+}
+running off; T_CGROUP2=0; one_line "cgroup v1"
+running off; T_VIRT=lxc; one_line "This is a container (lxc)"
+running off; T_VIRT=openvz; one_line "This is a container (openvz)"
+running off; T_BUSY=1; one_line "Run the installer again, or 'sudo distortion buffer on', after the call."
+running off; T_FREE=$((RESERVE + GIB / 2))
+one_line "  This server is not qualified for buffered streaming: it does not have enough free disk space. Free some space and run the installer again to add buffered streaming."
+if out=$( (buffer_on) 2>&1 ); then fail "'buffer on' went on without the disk space"; fi
+[[ $out == *"This server is not qualified for buffered streaming"* ]] || fail "'buffer on' without the disk space: $out"
+echo "PASS: a bad disk is silent in the offer and explained by 'buffer on'; cgroup v1, OpenVZ, LXC, a live call and too little disk get one line"
 
-# ---- the image cannot be fetched
-server; T_PIN=0
-buffer_offer 2>"$work/said"
-[[ $DISTORTION_BUFFER == off && ! -e $work/probed ]] || fail "offered, or tested, without an image to run"
-[[ $(grep -c . "$work/said") == 2 && $(grep -c "This server's installer cannot fetch the buffer yet" "$work/said") == 1 ]] ||
-  fail "one line when the image cannot be fetched: $(cat "$work/said")"
-server; T_PIN=0
-BUFFER=disk buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == off ]] || fail "BUFFER=disk turned it on without an image"
-if out=$( (NOW=0; buffer_on) 2>&1 ); then fail "'buffer on' went on without an image"; fi
-[[ $out == *"cannot fetch the buffer yet"* && $out == *"Nothing was changed"* && ! -e $work/probed ]] || fail "'buffer on' without an image: $out"
-echo 'PASS: while the image cannot be fetched nothing is offered, in one line, and the install goes on with it off'
+# The offer comes after the start: a new server's parts are up before anything is asked or measured.
+(
+  rm -f "$DS_DIR/compose.yml" "$DS_DIR/state/images.env" "$work/dc"
+  server
+  T_REQUIRED_UP=1 T_BUFFER_UP=1 T_BUFFER_OK=1
+  printf '%s\n' "GATEWAY_DOMAIN=$GATEWAY_DOMAIN" >"$DS_DIR/.env"
+  for f in preflight install_docker host_tuning offer_baseline mark_livekit_ip public_checks reach_checks show_claim closing; do eval "$f() { :; }"; done
+  first_pins() {
+    printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
+    load_pins
+  }
+  write_probe() { echo probe >>"$work/dc"; printf '180'; }
+  cmd_install 2>"$work/said" || fail "the install stopped"
+  [[ $(grep -n . "$work/dc" | grep -m1 -F 'up -d --remove-orphans') == 1:* ]] || fail "the server's parts are not started first: $(cat "$work/dc")"
+  [[ $(grep -n '^probe$' "$work/dc" | cut -d: -f1) -gt 1 ]] || fail "the disk was tested before the start: $(cat "$work/dc")"
+  [[ $(grep -c -- '--no-deps buffer' "$work/dc") == 1 ]] || fail "the buffer was not started on its own: $(cat "$work/dc")"
+  [[ $(grep -n 'All services healthy\|Buffered streaming (optional)' "$work/said" | cut -d: -f2- | tr -d '\n') == *"All services healthy"*"Buffered streaming (optional)"* ]] ||
+    fail "the offer is not made after the start: $(cat "$work/said")"
+  grep -q '^DISTORTION_BUFFER=on$' "$DS_DIR/.env" || fail "the install under --yes did not turn it on"
+  [[ $(tail -n 1 "$work/dc") == self ]] || fail "the install did not go on after the offer"
+) || exit 1
+echo 'PASS: the offer comes after the first start, and the install goes on after it'
 
 # ---- compose
-GATEWAY_DOMAIN=gateway.example.org LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org
 # Turned on, but the image is not pinned: the part cannot run, so nothing points at it.
 server
-DISTORTION_BUFFER=disk DISTORTION_BUFFER_MB=1646 DISTORTION_BUFFER_STREAMS=1
+DISTORTION_BUFFER=on DISTORTION_BUFFER_MB=4096 DISTORTION_BUFFER_MEM_MB=1280 DISTORTION_BUFFER_QUEUE_MB=128
 comp_wanted buffer || fail "the setting asks for the buffer"
 if comp_enabled buffer; then fail "comp_enabled is true without a pin"; fi
 [[ $(compose_profiles) == tls ]] || fail "the profile is on without a pin: $(compose_profiles)"
 [[ $(required_components | tr '\n' ' ') == "gateway chat-relay p2p livekit caddy " ]] || fail "required: $(required_components | tr '\n' ' ')"
 render_compose
 grep -q 'container_name: distortion-buffer' "$DS_DIR/compose.yml" || fail "the buffer service is missing"
-if grep -q BufferedShare "$DS_DIR/compose.yml"; then fail "the gateway is pointed at a buffer that cannot run"; fi
+if gateway_points_at_buffer; then fail "the gateway is pointed at a buffer that cannot run"; fi
 echo 'PASS: comp_enabled is false without a pin: no profile, and the gateway is not pointed at the buffer'
 
-PIN_BUFFER=docker.io/toughspirit/distortion-buffer@sha256:cc
+PIN_BUFFER=$PIN_C
 comp_enabled buffer || fail "comp_enabled with the setting and a pin"
 [[ $(compose_profiles) == tls,buffer ]] || fail "profiles for tls + buffer: $(compose_profiles)"
 [[ $(DISTORTION_TLS=external compose_profiles) == buffer ]] || fail "profiles for an own proxy + buffer"
@@ -336,221 +350,283 @@ grep -q '      BufferedShare__ServiceUrl: http://buffer:8097$' "$c" || fail "the
 grep -q 'networks: \[default, chat, keyholder, buffer\]$' "$c" || fail "the gateway is not on the buffer's network"
 grep -q 'depends_on: \[chat-relay\]$' "$c" || fail "the gateway must not wait for the buffer"
 # shellcheck disable=SC2016 # compose reads that variable, not this script
-for line in 'image: ${PIN_BUFFER:-none}' 'profiles: [buffer]' 'Buffer__Mode: disk' "Buffer__Bytes: \"$((1646 * 1048576))\"" \
-  'Buffer__MaxStreams: "1"' 'Buffer__MaxKbps: "20000"' 'Buffer__MaxViewersPerShare: "8"' "- $DS_DIR/data/buffer:/data" \
-  'read_only: true' 'cpu_shares: 256' 'mem_limit: 256m' 'memswap_limit: 256m' 'pids_limit: 64' 'networks: [buffer]' \
-  'test: [CMD, /usr/local/bin/distortion-buffer, healthcheck]'; do
-  grep -qF -- "    $line" "$c" || fail "disk mode compose lacks: $line"
+for line in 'image: ${PIN_BUFFER:-none}' 'profiles: [buffer]' 'Buffer__Listen: 0.0.0.0:8097' 'Buffer__Dir: /data' \
+  'Buffer__Bytes: "4294967296"' 'Buffer__MinFreeBytes: "1073741824"' 'Buffer__WriteBehindBytes: "134217728"' \
+  "- $DS_DIR/data/buffer:/data" 'read_only: true' 'cpu_shares: 256' 'mem_limit: 1280m' 'memswap_limit: 1280m' \
+  'pids_limit: 64' 'networks: [buffer]' 'test: [CMD, /usr/local/bin/distortion-buffer, healthcheck]'; do
+  grep -qF -- "    $line" "$c" || fail "the compose service lacks: $line"
 done
 service=$(sed -n '/^  buffer:$/,/^networks:$/p' "$c")
 [[ $service == *container_name* && $service != *ports:* && $service != *tmpfs:* && $service != *depends_on* ]] ||
-  fail "the buffer has a port, a tmpfs or a dependency in disk mode"
-DISTORTION_BUFFER=ram DISTORTION_BUFFER_MB=330 DISTORTION_BUFFER_STREAMS=2 DISTORTION_BUFFER_KBPS=8000
+  fail "the buffer has a port, a tmpfs or a dependency"
+[[ $(grep -c 'Buffer__' <<<"$service") == 5 ]] || fail "the service gets settings that are gone: $(grep 'Buffer__' <<<"$service")"
+DISTORTION_BUFFER_MB=1024 DISTORTION_BUFFER_MEM_MB=256 DISTORTION_BUFFER_QUEUE_MB=40
 render_compose
-for line in 'Buffer__Mode: ram' "Buffer__Bytes: \"$((330 * 1048576))\"" 'Buffer__MaxStreams: "2"' 'Buffer__MinFreeBytes: "536870912"' \
-  '  - /data:size=330m,uid=10001,gid=10001,mode=0700' 'mem_limit: 458m' 'memswap_limit: 458m'; do
-  grep -qF -- "    $line" "$c" || fail "memory mode compose lacks: $line"
+for line in 'Buffer__Bytes: "1073741824"' 'Buffer__WriteBehindBytes: "41943040"' 'mem_limit: 256m' 'memswap_limit: 256m'; do
+  grep -qF -- "    $line" "$c" || fail "the smallest buffer's compose lacks: $line"
 done
-service=$(sed -n '/^  buffer:$/,/^networks:$/p' "$c")
-[[ $service == *tmpfs:* && $service != *data/buffer* && $service != *ports:* ]] || fail "memory mode mounts the folder"
-echo 'PASS: the compose service for disk and for memory, and the gateway joined to it only when it can run'
+echo 'PASS: the compose service carries the dedicated bytes, the write-behind queue and the memory limit, and the gateway is joined to it only when it can run'
 
 # ---- .env edited by hand
 server
-DISTORTION_BUFFER=disk DISTORTION_BUFFER_MB=1646
+DISTORTION_BUFFER=on DISTORTION_BUFFER_MB=4096 DISTORTION_BUFFER_MEM_MB=1280 DISTORTION_BUFFER_QUEUE_MB=128
 comp_wanted buffer || fail "valid settings do not count"
+for good in DISTORTION_BUFFER_QUEUE_MB=32 DISTORTION_BUFFER_QUEUE_MB=128 DISTORTION_BUFFER_MEM_MB=256 DISTORTION_BUFFER_MB=1024; do
+  (declare "$good"; comp_wanted buffer) || fail "$good does not count"
+done
 # shellcheck disable=SC2016 # text that must never be evaluated
-for bad in DISTORTION_BUFFER_STREAMS=0 DISTORTION_BUFFER_STREAMS= DISTORTION_BUFFER_STREAMS=65 DISTORTION_BUFFER_KBPS=499 \
-  DISTORTION_BUFFER_KBPS=40001 DISTORTION_BUFFER_KBPS=x DISTORTION_BUFFER_MB=0 DISTORTION_BUFFER_MB=1234567890 \
-  'DISTORTION_BUFFER_STREAMS=a[$(id)]' DISTORTION_BUFFER=sideways; do
+for bad in DISTORTION_BUFFER_QUEUE_MB=31 DISTORTION_BUFFER_QUEUE_MB=129 DISTORTION_BUFFER_QUEUE_MB= DISTORTION_BUFFER_QUEUE_MB=x \
+  DISTORTION_BUFFER_MEM_MB=255 DISTORTION_BUFFER_MEM_MB= DISTORTION_BUFFER_MEM_MB=12345678 DISTORTION_BUFFER_MB=0 \
+  DISTORTION_BUFFER_MB=1000 DISTORTION_BUFFER_MB= DISTORTION_BUFFER_MB=12345678901234 'DISTORTION_BUFFER_MB=a[$(id)]' \
+  DISTORTION_BUFFER=disk DISTORTION_BUFFER=ram DISTORTION_BUFFER=sideways; do
   if (declare "$bad"; comp_wanted buffer); then fail "$bad counts as a buffer that is on"; fi
   out=$(declare "$bad"; render_compose 2>&1; grep -c 'container_name: distortion-buffer' "$DS_DIR/compose.yml" || true)
   [[ $out == 0 ]] || fail "$bad reached compose.yml: $out"
 done
-# With the buffer off, numbers that are not valid do not become the defaults of the next offer.
-server; DISTORTION_BUFFER_STREAMS=0 DISTORTION_BUFFER_KBPS=7
-check 1 1
-choose_buffer 0 || fail "invalid numbers in .env stopped the offer"
-[[ $BUF_STREAMS == 2 && $BUF_KBPS == 20000 ]] || fail "the defaults after invalid numbers: $BUF_STREAMS $BUF_KBPS"
-echo 'PASS: buffer values in .env outside the bounds count as off and never reach arithmetic or compose.yml'
+# A queue edited out of its bounds: the buffer counts as off, and the installer run again makes its offer again.
+running on
+set_env_key DISTORTION_BUFFER_QUEUE_MB 200
+install_again 2>"$work/said" || fail "the installer run again stopped on a hand-edited .env"
+{ said 'Buffered streams are kept on / (92 GiB free).' && ! said 'Chosen before'; } || fail "the offer was not made again: $(cat "$work/said")"
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_QUEUE_MB == 128 && $DISTORTION_BUFFER_MB == $((46 * 1024)) ]] || fail "the offer made again was not taken: $DISTORTION_BUFFER_QUEUE_MB"
+echo 'PASS: buffer values in .env outside the bounds count as off, never reach arithmetic or compose.yml, and the offer is made again'
 
 # ---- a buffer that cannot be started never stops the server
-# docker compose: the first step (the parts every server runs) and the buffer's own are told apart, and fail on demand.
-dc() {
-  printf '%s|%s\n' "${DS_SKIP_OPTIONAL:-0}" "$*" >>"$work/dc"
-  if [[ ${DS_SKIP_OPTIONAL:-0} == 1 ]]; then [[ $T_REQUIRED_UP == 1 ]]; return; fi
-  if [[ $* == *"--no-deps buffer"* ]]; then [[ $T_BUFFER_UP == 1 ]]; return; fi
-}
-docker() { :; }
-sleep() { :; }
-pull() { :; }
-container_ok() { [[ $1 != distortion-buffer || $T_BUFFER_OK == 1 ]]; }
-wait_healthy() { :; }
-open_swarm_port() { :; }
-install_timer() { :; }
-install_self() { echo self >>"$work/dc"; }
-cmd_status() { :; }
-PIN_C=docker.io/toughspirit/distortion-buffer@sha256:cc
-# running mode: a server whose .env and pins have the buffer in that mode (off: without it)
-running() {
-  server
-  T_REQUIRED_UP=1 T_BUFFER_UP=1 T_BUFFER_OK=1 NOW=0
-  printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
-  if [[ $1 != off ]]; then
-    printf '%s\n' "PIN_BUFFER=$PIN_C" >>"$DS_DIR/state/images.env"
-    set_env_key DISTORTION_BUFFER_MB 1646; set_env_key DISTORTION_BUFFER_STREAMS 1
-    set_env_key DISTORTION_BUFFER_KBPS 20000; set_env_key DISTORTION_BUFFER "$1"
-  fi
-  load_pins
-  render_all
-  rm -f "$work/dc" "$DS_DIR/state/history.log" "$DS_DIR/state/quarantine"
-}
-gateway_points_at_buffer() { grep -q BufferedShare "$DS_DIR/compose.yml"; }
-# stopped command…: runs it as the script does, where a step that fails ends the run; STOPPED is its status.
-# (Called on a line of its own: inside `if` the shell would not let a failing step end it.)
-stopped() { set +e; (set -e; "$@") >/dev/null 2>&1; STOPPED=$?; set -e; }
-
-# A new server: the buffer's container cannot be created or started.
-running disk; T_BUFFER_UP=0
+# An install picked up again with the buffer already on in .env: its container cannot be created or started.
+running on; T_BUFFER_UP=0
 gateway_points_at_buffer || fail "the gateway is not pointed at a buffer that is pinned"
 first_start 2>"$work/said" || fail "a buffer that cannot be started stopped the install"
 [[ $(head -n 1 "$work/dc") == "1|up -d --remove-orphans" ]] || fail "the parts every server runs are not started first, on their own: $(cat "$work/dc")"
-[[ $DISTORTION_BUFFER == off && -z $PIN_BUFFER && $(cat "$DS_DIR/.env") == *DISTORTION_BUFFER=off* ]] || fail "the buffer was not turned off: $DISTORTION_BUFFER $PIN_BUFFER"
-if gateway_points_at_buffer; then fail "the gateway is still pointed at a buffer that is gone"; fi
+{ is_off && [[ $(cat "$DS_DIR/.env") == *DISTORTION_BUFFER=off* ]]; } || fail "the buffer was not turned off: $DISTORTION_BUFFER $PIN_BUFFER"
 { said 'All services healthy' && said 'The buffer did not start, so buffered streaming is off.'; } || fail "what the install says: $(cat "$work/said")"
 # It starts but never becomes healthy.
-running disk; T_BUFFER_OK=0
+running on; T_BUFFER_OK=0
 first_start 2>"$work/said" || fail "a buffer that is not healthy stopped the install"
-[[ $DISTORTION_BUFFER == off && -z $PIN_BUFFER ]] || fail "a buffer that never became healthy was kept"
-if gateway_points_at_buffer; then fail "the gateway is pointed at a buffer that is not healthy"; fi
+is_off || fail "a buffer that never became healthy was kept"
 # It starts.
-running disk
+running on
 first_start 2>"$work/said" || fail "the install stopped"
-{ [[ $DISTORTION_BUFFER == disk && $PIN_BUFFER == "$PIN_C" ]] && said 'Buffered streaming is on'; } || fail "a buffer that started was not kept"
+{ [[ $DISTORTION_BUFFER == on && $PIN_BUFFER == "$PIN_C" ]] && said 'Buffered streaming is on'; } || fail "a buffer that started was not kept"
 # The parts every server runs still stop an install when they cannot start.
-running disk; T_REQUIRED_UP=0
+running on; T_REQUIRED_UP=0
 stopped first_start
 [[ $STOPPED != 0 ]] || fail "an install went on although the server's own parts could not start"
-echo 'PASS: an install whose buffer cannot be started, or never becomes healthy, goes on with the buffer off'
+# The offer on a new server: the buffer cannot be started, is not healthy, or has no image. The install goes on.
+for bad in T_BUFFER_UP=0 T_BUFFER_OK=0 T_PIN=0; do
+  running off; declare "$bad"
+  stopped buffer_offer
+  [[ $STOPPED == 0 ]] || fail "$bad: the offer stopped the install"
+  buffer_offer 2>"$work/said"
+  { is_off && said "'sudo distortion buffer on' tries again." && [[ $(cat "$DS_DIR/.env") != *DISTORTION_BUFFER=on* ]]; } ||
+    fail "$bad: the offer left the buffer half on: $(cat "$work/said")"
+done
+running off; T_PIN=0
+buffer_offer 2>"$work/said"
+{ said 'Nothing was changed.' && ! grep -q 'up -d' "$work/dc" 2>/dev/null; } || fail "without an image something was restarted: $(cat "$work/said")"
+echo 'PASS: a buffer that cannot be started, never becomes healthy or has no image leaves the install going, with the buffer off'
 
 # apply, an update after a script change, the installer run again: the pin goes, the setting stays for the next update.
-running ram; T_BUFFER_UP=0
-: >"$DS_DIR/$BUFFER_DIR_NAME/left-by-disk-mode"
+running on; T_BUFFER_UP=0
 rewrite_configuration 2>"$work/said" || fail "a buffer that cannot be started stopped the configuration"
-[[ -z $PIN_BUFFER && $DISTORTION_BUFFER == ram && $(compose_profiles) == tls ]] || fail "the pin of a buffer that cannot start was kept: $PIN_BUFFER"
+[[ -z $PIN_BUFFER && $DISTORTION_BUFFER == on && $(compose_profiles) == tls ]] || fail "the pin of a buffer that cannot start was kept: $PIN_BUFFER"
 if gateway_points_at_buffer; then fail "the gateway is pointed at a buffer that could not be started"; fi
 [[ $(grep -c '^1|up -d --remove-orphans$' "$work/dc") == 2 && $(grep -c 'could not be started' "$DS_DIR/state/history.log") == 1 ]] ||
   fail "the server's parts are started again without the buffer, and the history says why: $(cat "$work/dc")"
-[[ ! -e $DS_DIR/$BUFFER_DIR_NAME/left-by-disk-mode ]] || fail "what disk mode left behind stays while the buffer is in memory"
-running disk
-: >"$DS_DIR/$BUFFER_DIR_NAME/a-share"
+[[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk; off for now: it could not be started (distortion update tries again)" ]] ||
+  fail "the status of a buffer that was dropped: $(buffer_status_line)"
+running on
+: >"$DS_DIR/$BUFFER_DIR_NAME/a-stream"
 rewrite_configuration 2>/dev/null
-[[ $PIN_BUFFER == "$PIN_C" && -e $DS_DIR/$BUFFER_DIR_NAME/a-share ]] || fail "a buffer on disk that starts lost its pin or its files"
+[[ $PIN_BUFFER == "$PIN_C" && -e $DS_DIR/$BUFFER_DIR_NAME/a-stream ]] || fail "a buffer that starts lost its pin or its files"
 set_env_key DISTORTION_BUFFER off
 rewrite_configuration 2>/dev/null
-[[ ! -e $DS_DIR/$BUFFER_DIR_NAME/a-share ]] || fail "what the buffer held stays after it was turned off in .env"
-running disk; T_REQUIRED_UP=0
+[[ ! -e $DS_DIR/$BUFFER_DIR_NAME/a-stream ]] || fail "what the buffer held stays after it was turned off in .env"
+running on; T_REQUIRED_UP=0
 stopped rewrite_configuration
 [[ $STOPPED != 0 ]] || fail "the configuration went on although the server's own parts could not start"
-echo 'PASS: apply and a script change drop a buffer that cannot be started and carry on; leftovers of disk mode are deleted'
+echo 'PASS: apply and a script change drop a buffer that cannot be started and carry on; what it held is deleted once it is off'
 
 # `buffer on`: it says so, and the server is as before.
 running off; T_BUFFER_UP=0
-check 1 0
-BUFFER=disk choose_buffer 1
-if buffer_start "$PIN_C" 2>/dev/null; then fail "'buffer on' reported a buffer that could not be started"; fi
-[[ $BUF_WHY == *"The server runs as before."* && $DISTORTION_BUFFER == off && -z $PIN_BUFFER ]] || fail "'buffer on' after a failed start: $BUF_WHY"
-if gateway_points_at_buffer; then fail "'buffer on' left the gateway pointed at the buffer"; fi
 if out=$( (buffer_on) 2>&1 ); then fail "'buffer on' ended well although the buffer could not be started"; fi
 [[ $out == *"The server runs as before."* && $(cat "$DS_DIR/.env") == *DISTORTION_BUFFER=off* ]] || fail "'buffer on' with a buffer that cannot start: $out"
-T_BUSY=1
+running off; T_BUFFER_UP=0
+buffer_check 1 2>/dev/null; buffer_choose 1 2>/dev/null
+if buffer_start 2>/dev/null; then fail "'buffer on' reported a buffer that could not be started"; fi
+{ [[ $BUF_WHY == *"The server runs as before."* ]] && is_off; } || fail "'buffer on' after a failed start: $BUF_WHY"
+# During a call it refuses before anything; with --now the write test still does not run, and it says so.
+running off; T_BUSY=1
 if out=$( (buffer_on) 2>&1 ); then fail "'buffer on' went on during a call"; fi
-[[ $out == *"can then only offer memory mode"* ]] || fail "what --now gives during a call is not said: $out"
-echo "PASS: 'buffer on' with a buffer that cannot be started ends with it off, and says the server runs as before"
+[[ $out == *"A call is live. Turning buffered streaming on restarts the gateway"* && ! -e $work/dc && ! -e $work/probed ]] || fail "'buffer on' during a call: $out"
+if out=$( (NOW=1; buffer_on) 2>&1 ); then fail "'buffer on --now' went on during a call"; fi
+[[ $out == *"the disk's write test does not run during a call"* && ! -e $work/probed ]] || fail "'buffer on --now' during a call: $out"
+# It works, and run again it changes the amount and measures the memory again.
+running off
+out=$( (buffer_on; grep '^DISTORTION_BUFFER' "$DS_DIR/.env") 2>&1 ) || fail "'buffer on' failed: $out"
+[[ $out == *"Buffered streaming lets people share their screen with a short delay"* && $out == *"Buffered streaming is on: 46 GiB of disk"* && $out == *"DISTORTION_BUFFER_MB=47104"* ]] ||
+  fail "'buffer on': $out"
+running on; T_AVAIL=$((GIB))
+out=$( (BUFFER_GB=2; buffer_on; grep '^DISTORTION_BUFFER' "$DS_DIR/.env") 2>&1 ) || fail "'buffer on' run again failed: $out"
+[[ $out == *"DISTORTION_BUFFER_MB=2048"* && $out == *"DISTORTION_BUFFER_MEM_MB=819"* && $out == *"DISTORTION_BUFFER_QUEUE_MB=128"* && $out == *"DISTORTION_BUFFER=on"* ]] ||
+  fail "'buffer on' run again: $out"
+running on; typed 0
+out=$( (buffer_on; cat "$DS_DIR/.env") 2>&1 ) || fail "'buffer on' answered with 0 failed"
+[[ $out == *"Nothing was changed."* && $out == *"DISTORTION_BUFFER_MB=4096"* && $out == *"DISTORTION_BUFFER=on"* ]] || fail "'buffer on' answered with 0: $out"
+echo "PASS: 'buffer on' says why it refused, ends with the buffer off when it cannot be started, and run again changes the amount"
 
 # ---- the installer run again on an installed server
 running off
 install_again 2>"$work/said" || fail "the installer run again stopped"
 [[ $(grep -c '^self$' "$work/dc") == 1 ]] || fail "the new script was not installed as the command"
 { said "Configuration written" && [[ $(grep -c 'configuration rewritten' "$DS_DIR/state/history.log") == 1 ]]; } || fail "the new script's configuration was not written"
-{ said 'Buffered streaming (optional)' && said 'viewers can go back 10 min in each. That takes 3.2 GiB of disk.'; } || fail "the offer was not made where the buffer is off"
-[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_STREAMS == 2 && $DISTORTION_BUFFER_MB == 3291 && $PIN_BUFFER == "$PIN_C" ]] ||
-  fail "the default offer was not taken: $DISTORTION_BUFFER $DISTORTION_BUFFER_STREAMS $DISTORTION_BUFFER_MB $PIN_BUFFER"
+{ said 'Buffered streaming (optional)' && said 'Buffered streams are kept on / (92 GiB free).'; } || fail "the offer was not made where the buffer is off"
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == $((46 * 1024)) && $PIN_BUFFER == "$PIN_C" ]] ||
+  fail "the default offer was not taken: $DISTORTION_BUFFER $DISTORTION_BUFFER_MB $PIN_BUFFER"
 gateway_points_at_buffer || fail "the gateway is not pointed at the buffer that was turned on"
 # Again: nothing is asked and nothing changes.
 before=$(cat "$DS_DIR/.env" "$DS_DIR/state/images.env" "$DS_DIR/compose.yml")
 install_again 2>"$work/said" || fail "the installer run a second time stopped"
-if said 'Buffered streaming (optional)'; then fail "the offer was made where the buffer is on"; fi
+{ said "Chosen before: 46 GiB of disk in $DS_DIR/data/buffer, up to 4.7 GiB of memory" && ! said 'How much of it'; } || fail "the question was asked where the buffer is on: $(cat "$work/said")"
 [[ $(cat "$DS_DIR/.env" "$DS_DIR/state/images.env" "$DS_DIR/compose.yml") == "$before" ]] || fail "running it twice changed the server"
 # BUFFER=off declines; a buffer that cannot be started leaves the server as it was; a live call stops it before anything.
 running off
 BUFFER=off install_again 2>/dev/null
-[[ $DISTORTION_BUFFER == off && -z $PIN_BUFFER ]] || fail "BUFFER=off was not kept"
+is_off || fail "BUFFER=off was not kept"
 running off; T_BUFFER_UP=0
 install_again 2>"$work/said" || fail "a buffer that cannot be started stopped the installer run again"
-{ [[ $DISTORTION_BUFFER == off && -z $PIN_BUFFER ]] && said "'sudo distortion buffer on' tries again."; } || fail "a failed start in the installer run again"
+{ is_off && said "'sudo distortion buffer on' tries again."; } || fail "a failed start in the installer run again"
 running off; T_BUSY=1
 if out=$( (install_again) 2>&1 ); then fail "the installer run again went on during a call"; fi
 [[ $out == *"A call is live"* && ! -e $work/dc ]] || fail "something was changed during a call: $out"
+# With --now during a call the configuration is written, and the offer waits for the call to end: one line.
+running off; T_BUSY=1; NOW=1
+install_again 2>"$work/said" || fail "the installer run again with --now stopped"
+{ is_off && said "Configuration written" && said "after the call." && [[ ! -e $work/probed ]]; } || fail "--now during a call: $(cat "$work/said")"
 echo 'PASS: the installer run again installs the script, writes its configuration and offers the buffer where it is off; twice changes nothing'
 
 # ---- pins
-server; DISTORTION_BUFFER=ram DISTORTION_BUFFER_MB=330
+server; DISTORTION_BUFFER=on DISTORTION_BUFFER_MB=4096 DISTORTION_BUFFER_MEM_MB=1280 DISTORTION_BUFFER_QUEUE_MB=128
 printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
 load_pins
 [[ -z $PIN_BUFFER && -z $PIN_CADDY && $PIN_GATEWAY == *sha256:aa ]] || fail "a pin the file does not name survived load_pins"
 if comp_enabled buffer; then fail "after the earlier pins came back, the profile is on without a pin"; fi
 # Going back: a buffer turned on since keeps the image it ran, unless that image failed here.
-declare -A ran=([buffer]=docker.io/toughspirit/distortion-buffer@sha256:cc)
-docker() { :; }
+declare -A ran=([buffer]=$PIN_C)
 keep_optional_pins ran 2>/dev/null
 [[ $PIN_BUFFER == *sha256:cc && $(cat "$DS_DIR/state/images.env") == *PIN_BUFFER=docker.io/toughspirit/distortion-buffer@sha256:cc* ]] ||
   fail "the buffer lost its image in a rollback"
 printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
-printf '%s\n' docker.io/toughspirit/distortion-buffer@sha256:cc >"$DS_DIR/state/quarantine"
+printf '%s\n' "$PIN_C" >"$DS_DIR/state/quarantine"
 load_pins
 keep_optional_pins ran 2>/dev/null
 [[ -z $PIN_BUFFER ]] || fail "an image that failed here came back in a rollback"
 [[ $(compose_profiles) == tls ]] || fail "the profile is on without a pin after a rollback"
+# An image that failed here is not started by the offer either.
+running off
+printf '%s\n' "$PIN_C" >"$DS_DIR/state/quarantine"
+buffer_offer 2>"$work/said" || fail "an image that failed here stopped the install"
+{ is_off && said 'The newest buffer image did not start on this server after an update' && ! grep -q 'up -d' "$work/dc" 2>/dev/null; } || fail "an image that failed here was started: $(cat "$work/said")"
 rm -f "$DS_DIR/state/quarantine" "$DS_DIR/state/history.log"
 echo 'PASS: a rollback cannot leave the profile on without a pin, and keeps a buffer that was turned on since'
 
 # ---- the nightly check
-server
-set_env_key DISTORTION_BUFFER_MB 1646
-set_env_key DISTORTION_BUFFER disk
+running on
 before=$(cat "$DS_DIR/.env")
 buffer_nightly
-[[ ! -e $DS_DIR/state/history.log ]] || fail "the nightly check wrote about a budget that fits"
-T_FREE=$((8 * GIB))
+[[ ! -e $DS_DIR/state/history.log ]] || fail "the nightly check wrote about an amount that fits"
+# (1 MiB over, for the few kB the folders made by now take in the reserve)
+T_FREE=$((RESERVE + 3 * GIB + 1024))
 buffer_nightly; buffer_nightly
-[[ $(grep -c 'no longer fits' "$DS_DIR/state/history.log") == 1 ]] || fail "the nightly check writes one line, once"
-[[ $DISTORTION_BUFFER == disk && $DISTORTION_BUFFER_MB == 1646 && $(cat "$DS_DIR/.env") == "$before" && ! -e $work/probed ]] ||
+[[ $(grep -c 'no longer fit' "$DS_DIR/state/history.log") == 1 ]] || fail "the nightly check writes one line, once"
+[[ $(tail -n 1 "$DS_DIR/state/history.log") == *"the 4 GiB of disk dedicated to it no longer fit this server (it has 3 GiB for it now)"* ]] ||
+  fail "the nightly line: $(tail -n 1 "$DS_DIR/state/history.log")"
+[[ $DISTORTION_BUFFER == on && $DISTORTION_BUFFER_MB == 4096 && $(cat "$DS_DIR/.env") == "$before" && ! -e $work/probed ]] ||
   fail "the nightly check changed the setting or ran the write test"
 T_FREE=$((100 * GIB))
 buffer_nightly
-T_FREE=$((8 * GIB))
+T_FREE=$((RESERVE + GIB / 2 + 1024))
 buffer_nightly
-[[ $(grep -c 'no longer fits' "$DS_DIR/state/history.log") == 2 ]] || fail "it writes again after the budget fitted in between"
-# In memory the service's own rule counts: it uses its whole budget while 512 MiB stay available beside it. A new
-# buffer is sized by a quarter, so one sized on a fresh install is not reported once the server's parts run.
-server; T_MMC=1
-buffer_offer 2>/dev/null
-[[ $DISTORTION_BUFFER == ram && $DISTORTION_BUFFER_MB == 1646 ]] || fail "the default in memory on 8 GiB"
-T_AVAIL=$((6 * GIB))
+[[ $(grep -c 'no longer fit' "$DS_DIR/state/history.log") == 2 && $(tail -n 1 "$DS_DIR/state/history.log") == *"(it has 512 MiB for it now)"* ]] ||
+  fail "it writes again after the amount fitted in between: $(tail -n 1 "$DS_DIR/state/history.log")"
+T_FREE=$((100 * GIB))
 buffer_nightly
-T_AVAIL=$((2 * GIB + 110 * 1024))
+T_MMC=1
 buffer_nightly
-[[ $(grep -c 'no longer fits' "$DS_DIR/state/history.log") == 2 ]] || fail "a buffer in memory that the service can use in full was reported"
-T_AVAIL=$((2 * GIB))
-buffer_nightly; buffer_nightly
-[[ $(grep -c 'no longer fits' "$DS_DIR/state/history.log") == 3 && $(tail -n 1 "$DS_DIR/state/history.log") == *"it has 1.5 GiB for it now"* ]] ||
-  fail "memory under the budget plus 512 MiB is written once: $(tail -n 1 "$DS_DIR/state/history.log")"
-# What the buffer itself holds is its own room.
-T_HELD=$((200 * 1024))
+[[ $(grep -c 'no longer fit' "$DS_DIR/state/history.log") == 3 && $(tail -n 1 "$DS_DIR/state/history.log") == *"SD card"* ]] || fail "a disk that became one streams do not belong on"
+# The amount that was dedicated fits exactly what is free.
+running on; T_FREE=$((RESERVE + 4 * GIB + 1024))
 buffer_nightly
-[[ ! -e $DS_DIR/state/buffer-does-not-fit ]] || fail "what the buffer holds was counted against it"
-echo 'PASS: the nightly check writes one history line when the budget no longer fits, and never changes the setting'
+[[ ! -e $DS_DIR/state/history.log ]] || fail "an amount equal to what is free was reported"
+running off
+buffer_nightly
+[[ ! -e $DS_DIR/state/history.log && ! -e $work/probed ]] || fail "the nightly check ran with the buffer off"
+echo 'PASS: the nightly check writes one history line when the dedicated disk no longer fits, and never changes the setting'
+
+# ---- the status commands, from the service's status (version 2)
+io() { # queueBytes oldestQueuedMs writeMsMax60 droppedSegments writeErrors
+  printf '"io":{"queueBytes":%s,"queueSegments":2,"queueMaxBytes":134217728,"queueMaxSegments":4096,"oldestQueuedMs":%s,"writeMsLast":3,"writeMsMax60":%s,"writeMsMax":900,"slowOps":0,"droppedSegments":%s,"droppedBytes":0,"writeErrors":%s,"failedSegments":0,"removalsWaiting":0,"ioPressureSome10":null}' "$@"
+}
+LIVE='{"id":"a","owner":"u1","room":"r","state":"live","bytes":536870912,"segments":200,"firstSeq":0,"lastSeq":199,"storedStartUs":1000000,"storedEndUs":201000000,"viewers":3,"finishByMs":null,"unwrittenSegments":2,"lostSegments":0}'
+FINISHING='{"id":"b","owner":"u2","room":"r","state":"finishing","bytes":104857600,"segments":40,"firstSeq":5,"lastSeq":44,"storedStartUs":5000000,"storedEndUs":50000000,"viewers":1,"finishByMs":1766666666000,"unwrittenSegments":0,"lostSegments":0}'
+EMPTY='{"id":"c","owner":"u3","room":"r","state":"live","bytes":0,"segments":0,"firstSeq":null,"lastSeq":null,"storedStartUs":null,"storedEndUs":null,"viewers":0,"finishByMs":null,"unwrittenSegments":0,"lostSegments":0}'
+status() { # state reason-or-null io streams
+  printf '{"v":2,"state":"%s","reason":%s,"dedicatedBytes":4294967296,"capacityBytes":4294967296,"usedBytes":1288490189,"trashBytes":0,"minFreeBytes":1073741824,"floorBytes":258750000,%s,"streams":[%s]}' "$@"
+}
+show() { buffer_show 2>"$work/said"; }
+running on
+T_JSON=$(status ok null "$(io 3145728 2400 41 0 0)" "$LIVE,$FINISHING,$EMPTY")
+show
+for line in "  Disk space  4 GiB dedicated in $DS_DIR/data/buffer, 1.2 GiB in use" \
+  '  Memory      up to 1.2 GiB; up to 128 MiB of it wait to be written to the disk' 'The service: ok' \
+  '  Streams     2 running, 1 finishing' '    running    512 MiB, 3 min stored' '    finishing  100 MiB, 45 s stored' \
+  '    running    0 MiB, 0 s stored' \
+  '  Disk: 3 MiB waiting to be written, the oldest for 2 s; slowest write in the last minute 41 ms.'; do
+  said "$line" || fail "'buffer status' lacks: $line: $(cat "$work/said")"
+done
+if said 'did not keep up' || said 'writes to the disk failed' || said 'reverse proxy'; then fail "'buffer status' reports what did not happen: $(cat "$work/said")"; fi
+[[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk, 1.2 GiB in use, 3 streams; ok" ]] || fail "the line of 'distortion status': $(buffer_status_line)"
+# Something was dropped: the second line, and only it.
+T_JSON=$(status ok null "$(io 0 0 2100 7 0)" "")
+show
+{ said '  Disk: 0 MiB waiting to be written, the oldest for 0 s; slowest write in the last minute 2100 ms.' &&
+  said 'The disk did not keep up: 7 parts of streams were lost since the service started. Viewers who were behind saw them skip.' &&
+  ! said 'writes to the disk failed' && said '  Streams     0 running, 0 finishing'; } || fail "the status after drops: $(cat "$work/said")"
+[[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk, 1.2 GiB in use, 0 streams; ok" ]] || fail "the line with no streams: $(buffer_status_line)"
+# A write failed: the third line, and only it.
+T_JSON=$(status ok null "$(io 1 100 5 0 4)" "$LIVE")
+show
+{ said '4 writes to the disk failed since the service started.' && ! said 'did not keep up' && said '  Disk: 1 MiB waiting to be written'; } ||
+  fail "the status after failed writes: $(cat "$work/said")"
+# A disk that refuses writes: the service refuses new streams, and both commands say why.
+T_JSON=$(status refusing '"the disk refuses writes"' "$(io 134217728 9000 30000 12 9)" "$LIVE")
+show
+{ said 'The service: refusing new streams: the disk refuses writes' && said 'The disk did not keep up: 12 parts' && said '9 writes to the disk failed'; } ||
+  fail "the status of a refusing service: $(cat "$work/said")"
+[[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk, 1.2 GiB in use, 1 streams; refusing new streams: the disk refuses writes" ]] ||
+  fail "the line of a refusing service: $(buffer_status_line)"
+T_JSON=$(status refusing '"the free space left above Buffer:MinFreeBytes does not hold 60 seconds of one stream"' "$(io 0 0 0 0 0)" "")
+[[ $(buffer_status_line) == *"; refusing new streams: the free space left above Buffer:MinFreeBytes does not hold 60 seconds of one stream" ]] || fail "a reason with a colon: $(buffer_status_line)"
+# A stream's own state is never taken for the service's.
+T_JSON='{"v":2,"streams":['$FINISHING'],"state":"ok","reason":null,"usedBytes":0,'$(io 0 0 0 0 0)'}'
+[[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk, 0 GiB in use, 1 streams; ok" ]] || fail "the fields in another order: $(buffer_status_line)"
+# No answer, or one of an older service.
+T_JSON=""
+show
+{ said 'The service: running, but its status did not answer' && said "  Disk space  4 GiB dedicated in $DS_DIR/data/buffer" && ! said 'in use' && ! said 'Disk:'; } ||
+  fail "the status without an answer: $(cat "$work/said")"
+T_JSON='{"state":"ok","reason":null,"windowSeconds":600,"usedBytes":5,"streams":[]}'
+[[ $(buffer_status_line) == "Buffered streaming: 4 GiB of disk; running, but its status did not answer" ]] || fail "an older service's status: $(buffer_status_line)"
+# Behind the owner's own reverse proxy: the note on request bodies.
+DISTORTION_TLS=external; T_JSON=$(status ok null "$(io 0 0 0 0 0)" "")
+show
+said 'Your reverse proxy must accept request bodies of 16 MiB on gateway.example.org' || fail "the reverse-proxy note"
+running off
+show
+said "Off. 'sudo distortion buffer on' checks this server and turns it on." || fail "'buffer status' with the buffer off"
+DISTORTION_BUFFER=on DISTORTION_BUFFER_MB=4096 DISTORTION_BUFFER_MEM_MB=1280 DISTORTION_BUFFER_QUEUE_MB=500
+show
+said 'Off: the DISTORTION_BUFFER_ values' || fail "'buffer status' with values that are not valid"
+echo "PASS: 'buffer status' and 'status' read status v2: space, memory, streams, the disk line, the lost parts only when some were, the failed writes only when some did, and why it refuses"
 
 # ---- the command line
 [[ $(bash "$repo/install.sh" --help 2>&1) == *"distortion buffer on|off|status"* ]] || fail "usage"
@@ -562,4 +638,8 @@ if out=$(DS_DIR=$fake bash "$repo/install.sh" buffer sideways 2>&1); then fail "
 [[ $out == *"Usage: distortion buffer on | off | status"* && $out != *"Unknown option"* ]] || fail "the words after 'buffer' are not passed to it: $out"
 out=$(DS_DIR=$fake bash "$repo/install.sh" buffer status 2>&1) || fail "'buffer status' failed on an installed server: $out"
 [[ $out == *"Off."* ]] || fail "'buffer status' with the buffer off: $out"
+# An .env of an older script (modes, shares, bitrate) is a server without the feature: nothing is carried over.
+printf '%s\n' DISTORTION_BUFFER=disk DISTORTION_BUFFER_MB=3291 DISTORTION_BUFFER_STREAMS=2 DISTORTION_BUFFER_KBPS=20000 >"$fake/.env"
+out=$(DS_DIR=$fake bash "$repo/install.sh" buffer status 2>&1) || fail "'buffer status' failed on an older .env: $out"
+[[ $out == *"Off."* && $out != *"not valid"* ]] || fail "'buffer status' on an older .env: $out"
 echo 'PASS: usage names the command, and its words reach it'
