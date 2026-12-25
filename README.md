@@ -137,7 +137,7 @@ Each night at the time you chose, the server:
 0. **Updates this script** when GitHub has a different version that passes a syntax check, then carries on with the new one and rewrites the configuration from it (as `distortion apply` would). New settings reach every server this way, without anyone logging in. Set `DISTORTION_SELF_UPDATE=false` in `/opt/distortion/.env` to turn it off. `distortion update` does the same.
 1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night.
 2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
-3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs) and p2p follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
+3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs), p2p and the buffer (where buffered streaming is on) follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
 4. **If a part has a new image:** it downloads it first, copies the data again, restarts, and checks every service.
 5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
 
@@ -180,6 +180,51 @@ Also part of every install:
 - **Capped logs.** Each container's logs and the system journal (200 MB) have size limits.
 - **No downloads during calls.** Updates only download while no call is live.
 
+## Buffered streaming (optional)
+
+Normally a screen share is real time: on a poor connection it freezes. A person can instead share as **Buffered**. Viewers then see the screen about 10 seconds late, it doesn't freeze, and they can pause and go back a few minutes. Voice is not delayed. The app tells the person sharing about the delay when they pick it.
+
+For this the server runs one more small service, the buffer. It keeps the last 1 to 10 minutes of each buffered share and deletes them when the share ends. Nothing else on a Distortion server stores what people share, so the feature is off unless you turn it on. Whoever runs the server can read a share's last minutes while they are there.
+
+Not every server can do it. The installer checks yours and offers the feature only if it passes; `sudo distortion buffer on` runs the same checks on a server that is already installed.
+
+**On disk** (the default) the server needs:
+- free disk space. The buffer gets at most half of what is free above a reserve: 2 GiB, the room chat files and the desktop client mirror may still fill, and room for the next data copy. On a fresh install that reserve is about 7.5 GiB, so a 10 GB disk doesn't qualify;
+- a real disk: not an SD card or eMMC (constant writing wears them out), and not a network or FUSE filesystem;
+- a disk that writes at least 20 MB/s. The installer measures it by writing 256 MB twice, never during a call;
+- 512 MB of available memory.
+
+**In memory** nothing is written to disk. The server needs:
+- spare memory. The buffer gets at most a quarter of it and always leaves 512 MB. A fresh install counts the total less 1 GiB; a running server counts what is available now;
+- not to be an OpenVZ or LXC container;
+- the kernel's memory controller on, or no swap. A Raspberry Pi has it off by default: add `cgroup_enable=memory cgroup_memory=1` to `/boot/firmware/cmdline.txt` and reboot.
+
+Both need cgroup v2, which every supported system has. A server that can't hold one minute of one share either way doesn't support the feature, and its users aren't offered Buffered.
+
+You choose how many buffered shares may run at once (default 1), the highest bitrate of one share (default 20 Mbit/s) and how far back viewers can go. The largest window that fits is preselected:
+
+| Window | Space for one share at 20 Mbit/s |
+|---|---|
+| 1 minute | 165 MB |
+| 2 minutes | 330 MB |
+| 5 minutes | 823 MB |
+| 10 minutes | 1.6 GB |
+
+Before you confirm, the installer shows what your choice costs:
+- **Writing.** On disk, a share that runs all day at 20 Mbit/s writes up to 216 GB a day; 4 hours a day is 36 GB.
+- **Traffic.** Each viewer downloads up to 9 GB per hour at 20 Mbit/s. On AWS, Google Cloud, Azure and Oracle Cloud outgoing traffic is billed, and the installer says so.
+- **Viewers.** At most 4 per CPU core watch one share, and never more than 12.
+
+| Command | What it does |
+|---|---|
+| `distortion buffer on` | Check the server, ask the questions above and turn the feature on. Run it again to change the settings |
+| `distortion buffer off` | Turn it off and delete the buffer's container and everything it held |
+| `distortion buffer status` | The settings, and whether the service takes new shares |
+
+`on` and `off` restart the gateway, so they refuse while a call is live unless you add `--now`. The buffer has no port of its own: apps reach it through the gateway, and nothing new has to be opened in a firewall.
+
+The buffer is updated with the rest of the server, but on its own terms: if its new image doesn't start, only the buffer goes back to its previous one, and the server's update stands. Each night the server checks again that the chosen size still fits; if it doesn't, it writes a line to the update history and leaves your setting alone. The service itself stops taking new shares when the room is gone.
+
 ## Commands
 
 After installing, run these as root (`sudo`):
@@ -195,6 +240,7 @@ After installing, run these as root (`sudo`):
 | `distortion tune` | Show and apply the server-wide network settings for calls, and offer the full server baseline |
 | `distortion ipwatch` | Follow a change of the public address. A timer runs it when address watching is on |
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
+| `distortion buffer on` / `off` / `status` | Buffered streaming: check the server and turn it on, turn it off, or show it (see above) |
 | `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
 | `distortion self-update` | Get the newest version of this script, then run `distortion apply` (the nightly run and `distortion update` do this on their own) |
 | `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name |
@@ -212,6 +258,8 @@ If the server already runs a web server on ports 80/443, choose "My own reverse 
 | relay name | TLS terminated by your proxy, then raw TCP to `127.0.0.1:5349` |
 
 The relay route has to be a raw TCP (layer-4) route, not an HTTP route. In nginx that means a `stream` block with `ssl_preread`; in Caddy it means the layer4 module.
+
+With buffered streaming on, your proxy must also accept request bodies of 16 MB on the gateway name, because the pieces of a share are uploaded through it. In nginx that is `client_max_body_size 16m;`. Caddy and Traefik have no limit unless you set one. With a smaller limit, buffered shares start and then show gaps. `distortion buffer status` reminds you of this.
 
 ## Unattended install
 
@@ -235,6 +283,11 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `TURN_UDP_PORT` | The relay's UDP port, default 3478. Use another where something else owns 3478 (e.g. a NetBird host) |
 | `GATEWAY_BIND` | Extra addresses the gateway's port 8082 is published on, comma-separated (127.0.0.1 is always included), e.g. a Docker bridge address your reverse proxy container reaches |
 | `TUNE`, `BASELINE` | `no`/`yes`: apply the call settings (default yes) and the full server baseline (default no) |
+| `BUFFER` | Buffered streaming: `off` (default under `--yes`), `disk` or `ram`. A server that fails the checks installs without it |
+| `BUFFER_STREAMS` | Buffered shares at once, 1 to 64 (default 1) |
+| `BUFFER_KBPS` | The highest bitrate of one buffered share in kbit/s, 500 to 40000 (default 20000) |
+| `BUFFER_WINDOW` | How far back viewers can go, in seconds: `60`, `120`, `300` or `600` (default: the largest that fits) |
+| `BUFFER_MB` | Instead of `BUFFER_WINDOW`: the buffer's size in MiB; the window follows from it |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |
@@ -248,6 +301,7 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `/opt/distortion/.env` | Your settings (private). After editing, run `distortion apply` |
 | `/opt/distortion/secrets/` | The server's keys. Back them up offline |
 | `/opt/distortion/data/` | Accounts, messages, files |
+| `/opt/distortion/data/buffer/` | Buffered streaming on disk: the last minutes of running shares. Emptied when a share ends and at every start, never backed up |
 | `/opt/distortion/snapshots/` | Nightly and pre-update copies of the data |
 | `/opt/distortion/state/` | Image pins, update history (`history.log`), skipped images |
 | `/opt/distortion/compose.yml`, `config/` | Generated by the script; your changes are replaced |

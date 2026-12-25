@@ -6,10 +6,12 @@
 #
 # After installing, the same script is /usr/local/bin/distortion:
 #   distortion status | update | check | rollback | backup | autoupdate | apply | self-update | export-keys | uninstall
+#   distortion buffer on | off | status     buffered streaming (optional; only on servers that pass its checks)
 #
 # How updates work: every component is an image on Docker Hub, followed by its tag:
-#   docker.io/toughspirit/distortion-{gateway,p2p}:main   (DS_TAG=develop for test servers); the chat key holder
-#   runs the gateway's image (command keyholder) and enrols itself once the owner has registered
+#   docker.io/toughspirit/distortion-{gateway,p2p,buffer}:main   (DS_TAG=develop for test servers); the chat key
+#   holder runs the gateway's image (command keyholder) and enrols itself once the owner has registered; the buffer
+#   (buffered streaming) is optional and runs only where the owner turned it on
 #   evoluhq/relay, livekit/livekit-server, livekit/caddyl4 at the fixed versions production runs
 # The server runs each one pinned by digest (/opt/distortion/state/images.env). A systemd timer runs
 # `distortion nightly` at the owner's time: when no call is live it backs up the data (a cold copy, a few
@@ -20,7 +22,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-18.1"
+SCRIPT_VERSION="2026-12-25.1"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -32,7 +34,10 @@ DS_TAG="${DS_TAG:-main}"
 # (BitTorrent between servers; only what the release key signed is taken or served).
 SWARM_PORT=6881
 # Images to pin. The chat key holder runs the gateway's image (command keyholder), so it updates with the gateway.
-COMPONENTS=(gateway chat-relay p2p livekit caddy)
+COMPONENTS=(gateway chat-relay p2p livekit caddy buffer)
+# Parts a server works without. One that cannot be found, downloaded or started warns and stays off: it never stops
+# an install, an update or a rollback, and it does not count for the server's health.
+OPTIONAL=(buffer)
 # Containers that write data: stopped for a cold copy of it.
 WRITERS=(gateway chat-relay p2p keyholder)
 
@@ -166,6 +171,10 @@ ACME_EMAIL="${ACME_EMAIL:-}" LIVEKIT_KEYS="" NODE_PUBLIC_IP="${NODE_PUBLIC_IP:-}
 BEHIND_NAT=0
 DOMAIN_KIND="" DUCKDNS_SUB="" DUCKDNS_TOK="" CLOUDFLARE_TOKEN=""
 DISTORTION_IP_WATCH=off DISTORTION_DUCKDNS_NAME="" DISTORTION_DUCKDNS_TOKEN="" DISTORTION_CLOUDFLARE_TOKEN=""
+# Buffered streaming: off, disk or ram; the budget in MiB, shares at once, the bitrate cap of one share in kbit/s and
+# the window in seconds. A .env from before the feature has none of these keys and reads as off.
+DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_STREAMS=1 DISTORTION_BUFFER_KBPS=20000
+DISTORTION_BUFFER_WINDOW=""
 
 # load_kv file: KEY=VALUE lines into variables, only the names this script writes. Values are never evaluated.
 load_kv() {
@@ -178,7 +187,12 @@ load_kv() {
 }
 
 load_env() { load_kv "$DS_DIR/.env"; }
-load_pins() { load_kv "$DS_DIR/state/images.env" || true; }
+# The pins are exactly what the file says: one it does not name is empty, also when an earlier file named it.
+load_pins() {
+  local c
+  for c in "${COMPONENTS[@]}"; do printf -v "PIN_$(comp_var "$c")" '%s' ""; done
+  load_kv "$DS_DIR/state/images.env" || true
+}
 installed() { [[ -f $DS_DIR/.env && -f $DS_DIR/state/images.env && -f $DS_DIR/compose.yml ]]; }
 
 # set_env_key KEY VALUE: replace or append one line of .env, keeping mode 600.
@@ -207,13 +221,33 @@ comp_default() {
 }
 comp_ref() { local v; v="DISTORTION_IMAGE_$(comp_var "$1")"; printf '%s' "${!v:-$(comp_default "$1")}"; }
 comp_pin() { local v; v="PIN_$(comp_var "$1")"; printf '%s' "${!v:-}"; }
-comp_enabled() {
+comp_optional() { [[ " ${OPTIONAL[*]} " == *" $1 "* ]]; }
+# comp_wanted: the settings ask for it. comp_enabled: it can also run; an optional part needs its image pin for that.
+comp_wanted() {
   case $1 in
     caddy) [[ $DISTORTION_TLS == caddy ]] ;;
+    buffer) [[ ( $DISTORTION_BUFFER == disk || $DISTORTION_BUFFER == ram ) && $DISTORTION_BUFFER_MB =~ ^[1-9][0-9]*$ ]] ;;
     *) return 0 ;;
   esac
 }
+comp_enabled() {
+  comp_wanted "$1" || return 1
+  if comp_optional "$1"; then [[ -n $(comp_pin "$1") ]]; fi
+}
+# The compose profile a part is started under; none for the parts every server runs.
+comp_profile() {
+  case $1 in
+    caddy) printf 'tls' ;;
+    buffer) printf 'buffer' ;;
+  esac
+}
+wanted_components() { local c; for c in "${COMPONENTS[@]}"; do if comp_wanted "$c"; then printf '%s\n' "$c"; fi; done; }
 enabled_components() { local c; for c in "${COMPONENTS[@]}"; do if comp_enabled "$c"; then printf '%s\n' "$c"; fi; done; }
+# The parts whose health is the server's health.
+required_components() {
+  local c
+  for c in "${COMPONENTS[@]}"; do if comp_enabled "$c" && ! comp_optional "$c"; then printf '%s\n' "$c"; fi; done
+}
 enabled_writers() { local c; for c in "${WRITERS[@]}"; do if comp_enabled "$c"; then printf '%s\n' "$c"; fi; done; }
 
 # remote_digest docker.io/ns/name:tag -> sha256:… (a HEAD request: Docker Hub does not count it against pull limits)
@@ -271,9 +305,21 @@ quarantined() { grep -qxF "$1" "$DS_DIR/state/quarantine" 2>/dev/null; }
 
 # ================================================================ docker compose
 
+# compose_profiles -> tls,buffer: the profiles of the parts that are enabled (DS_ALL_PROFILES=1: every profile, to
+# take everything down).
+compose_profiles() {
+  local c p out=()
+  for c in "${COMPONENTS[@]}"; do
+    p=$(comp_profile "$c")
+    if [[ -n $p ]] && { [[ ${DS_ALL_PROFILES:-0} == 1 ]] || comp_enabled "$c"; }; then out+=("$p"); fi
+  done
+  local IFS=,
+  printf '%s' "${out[*]:-}"
+}
+
 dc() {
-  local profiles=""
-  if [[ $DISTORTION_TLS == caddy ]]; then profiles=tls; fi
+  local profiles
+  profiles=$(compose_profiles)
   COMPOSE_PROFILES=$profiles docker compose --project-name distortion --project-directory "$DS_DIR" \
     -f "$DS_DIR/compose.yml" --env-file "$DS_DIR/.env" --env-file "$DS_DIR/state/images.env" "$@"
 }
@@ -299,7 +345,7 @@ keyholder_state() {
 
 stack_healthy() {
   local c
-  while IFS= read -r c; do container_ok "distortion-$c" || return 1; done < <(enabled_components)
+  while IFS= read -r c; do container_ok "distortion-$c" || return 1; done < <(required_components)
   keyholder_running || return 1
   curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1 || return 1
   curl -fsS --max-time 5 http://127.0.0.1:7880/ >/dev/null 2>&1 || return 1
@@ -316,7 +362,7 @@ wait_healthy() {
 
 unhealthy_list() {
   local c out=()
-  while IFS= read -r c; do container_ok "distortion-$c" || out+=("$c"); done < <(enabled_components)
+  while IFS= read -r c; do container_ok "distortion-$c" || out+=("$c"); done < <(required_components)
   keyholder_running || out+=(keyholder)
   printf '%s' "${out[*]:-}"
 }
@@ -996,6 +1042,12 @@ write_env() {
     echo "DISTORTION_DUCKDNS_NAME=$DISTORTION_DUCKDNS_NAME"
     echo "DISTORTION_DUCKDNS_TOKEN=$DISTORTION_DUCKDNS_TOKEN"
     echo "DISTORTION_CLOUDFLARE_TOKEN=$DISTORTION_CLOUDFLARE_TOKEN"
+    # Buffered streaming; changed with: distortion buffer on | off
+    echo "DISTORTION_BUFFER=$DISTORTION_BUFFER"
+    echo "DISTORTION_BUFFER_MB=$DISTORTION_BUFFER_MB"
+    echo "DISTORTION_BUFFER_STREAMS=$DISTORTION_BUFFER_STREAMS"
+    echo "DISTORTION_BUFFER_KBPS=$DISTORTION_BUFFER_KBPS"
+    echo "DISTORTION_BUFFER_WINDOW=$DISTORTION_BUFFER_WINDOW"
   } >"$DS_DIR/.env.new"
   chmod 600 "$DS_DIR/.env.new"
   mv "$DS_DIR/.env.new" "$DS_DIR/.env"
@@ -1015,7 +1067,7 @@ summary() {
   say "  Server    $NODE_PUBLIC_IP on $RTC_INTERFACE$nat"
   say "  HTTPS     $https"
   say "  Updates   $updates"
-  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p}:$DS_TAG"
+  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p,buffer}:$DS_TAG"
   say "  Files     $DS_DIR"
   confirm "Install now?" y || die "Cancelled. Nothing was installed; $DS_DIR/.env is kept for next time."
 }
@@ -1295,6 +1347,15 @@ render_compose() {
   if [[ ",$DISTORTION_GATEWAY_BIND," != *,127.0.0.1,* ]]; then binds+="      - \"127.0.0.1:8082:8080\"
 "; fi
   binds=${binds%$'\n'}
+  # Buffered streaming: the gateway is pointed at the buffer, and joins its network, only while the buffer can run
+  # (turned on and its image pinned). It never waits for it: with the buffer down it answers 503 for buffered shares.
+  local buffer_env="" buffer_net="" buffer_service=""
+  if comp_enabled buffer; then
+    buffer_env="      BufferedShare__ServiceUrl: http://buffer:8097
+"
+    buffer_net=", buffer"
+  fi
+  if comp_wanted buffer; then buffer_service=$(buffer_service_yaml); fi
   cat >"$DS_DIR/compose.yml.new" <<EOF
 # Written by distortion $SCRIPT_VERSION; your changes are replaced. Settings live in $DS_DIR/.env,
 # image digests in $DS_DIR/state/images.env. Run: distortion apply
@@ -1353,7 +1414,7 @@ services:
       Discovery__ServiceUrl: http://p2p:8090
       Discovery__ServiceStatusUrl: http://p2p:8091/internal/status
       Discovery__InternalListen: 0.0.0.0:8083
-      Network__TrustedProxies__0: 172.16.0.0/12
+${buffer_env}      Network__TrustedProxies__0: 172.16.0.0/12
     volumes:
       - $DS_DIR/data/gateway:/app/data
       - $DS_DIR/secrets:/app/secrets
@@ -1364,7 +1425,7 @@ $binds
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     logging: *logging
-    networks: [default, chat, keyholder]
+    networks: [default, chat, keyholder$buffer_net]
     depends_on: [chat-relay]
 
   chat-relay:
@@ -1478,6 +1539,7 @@ ${swarm_ports}    volumes:
     logging: *logging
     networks: [keyholder]
     depends_on: [gateway]
+$buffer_service
 
 networks:
   default: {}
@@ -1487,6 +1549,9 @@ networks:
   # Gateway <-> key holder only.
   keyholder:
     internal: true
+  # Gateway <-> buffer only (made only while the buffer runs).
+  buffer:
+    internal: true
 EOF
   chmod 600 "$DS_DIR/compose.yml.new"
   mv "$DS_DIR/compose.yml.new" "$DS_DIR/compose.yml"
@@ -1494,14 +1559,606 @@ EOF
 
 prepare_dirs() {
   local d
-  for d in data/gateway data/relay data/keyholder data/p2p data/caddy secrets claims snapshots state config; do
+  for d in data/gateway data/relay data/keyholder data/p2p data/caddy "$BUFFER_DIR_NAME" secrets claims snapshots state config; do
     mkdir -p "$DS_DIR/$d"
   done
   # The gateway and the key holder run as uid 1654: claims/ is the one folder they share.
   chown 1654:1654 "$DS_DIR/data/gateway" "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder"
   chown 1000:1000 "$DS_DIR/data/relay"
   chown 10001:10001 "$DS_DIR/data/p2p"
-  chmod 700 "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder" "$DS_DIR/snapshots" "$DS_DIR/state"
+  # The buffer (uid 10001) keeps what people share on screen in here for a few minutes: nobody else may look.
+  chown 10001:10001 "$DS_DIR/$BUFFER_DIR_NAME"
+  chmod 700 "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder" "$DS_DIR/snapshots" "$DS_DIR/state" \
+    "$DS_DIR/$BUFFER_DIR_NAME"
+}
+
+# ================================================================ buffered streaming (optional)
+
+# A person who shares their screen as "Buffered" uploads it in short pieces. The buffer service keeps the last
+# minutes of each share, and viewers watch about 10 seconds late: no freezes on a poor connection, and they can go
+# back. It is the only part of a server that holds what people share, in a rolling window that is wiped when the
+# share ends, so it runs only where the owner turned it on and the server passed the checks below.
+# Sizes are whole MiB, bitrates kbit/s, windows seconds. One second of a share takes cap x 1.15 (the service's rule).
+BUFFER_DIR_NAME=data/buffer
+BUFFER_PROBE_MB=256       # the write test: this much, written and synced, twice
+BUFFER_MIN_MBS=20         # the slowest disk, in MB/s, that gets disk mode
+BUFFER_BLOB_KB=4194304    # the gateway's budget for chat files (Chat__BlobTotalQuotaBytes)
+BUFFER_MIRROR_KB=1048576  # the client mirror's budget (P2p__Updates__MaxBytes)
+# Where the checks read; the tests point them elsewhere.
+BUFFER_MEMINFO=/proc/meminfo
+BUFFER_CGROUP=/sys/fs/cgroup
+# What buffer_check found (see there) and what buffer_prompt settled on.
+BUF_FACTS=() BUF_DISK_MB=0 BUF_DISK_WHY="" BUF_RAM_MB=0 BUF_RAM_WHY="" BUF_HINT="" BUF_PROBE=""
+BUF_MODE="" BUF_MB="" BUF_STREAMS="" BUF_KBPS="" BUF_WINDOW=""
+
+# buffer_mb_for streams kbps seconds -> the MiB that holds it (kbit/s x 125 bytes x 1.15 = 143.75 bytes a second)
+buffer_mb_for() { printf '%s' $((($1 * $2 * $3 * 14375 / 100 + 1048575) / 1048576)); }
+# buffer_window_for MiB streams kbps -> the seconds each share gets, 600 at most
+buffer_window_for() {
+  local w=$(($1 * 1048576 * 100 / ($2 * $3 * 14375)))
+  if ((w > 600)); then w=600; fi
+  printf '%s' "$w"
+}
+# tenths n -> 21.6, or 9 when the tenth is zero (n is the value times ten)
+tenths() { if (($1 % 10 == 0)); then printf '%s' $(($1 / 10)); else printf '%s.%s' $(($1 / 10)) $(($1 % 10)); fi; }
+# mb_text MiB -> 512 MB, 1.6 GB
+mb_text() { if (($1 < 1024)); then printf '%s MB' "$1"; else printf '%s GB' "$(tenths $(($1 * 10 / 1024)))"; fi; }
+window_text() { if (($1 % 60 == 0)); then printf '%s min' $(($1 / 60)); else printf '%s s' "$1"; fi; }
+# Viewers of one share: 4 per CPU core, 12 at most (every viewer is a download the gateway passes on).
+buffer_viewers() {
+  local n
+  n=$(($(cpu_count) * 4))
+  if ((n > 12)); then n=12; fi
+  printf '%s' "$n"
+}
+buffer_summary() {
+  local where=disk shares="1 share"
+  if [[ $DISTORTION_BUFFER == ram ]]; then where=memory; fi
+  if [[ $DISTORTION_BUFFER_STREAMS != 1 ]]; then shares="$DISTORTION_BUFFER_STREAMS shares"; fi
+  printf '%s of %s, %s at once, up to %s kbit/s, %s back' "$(mb_text "$DISTORTION_BUFFER_MB")" "$where" \
+    "$shares" "$DISTORTION_BUFFER_KBPS" \
+    "$(window_text "$(buffer_window_for "$DISTORTION_BUFFER_MB" "$DISTORTION_BUFFER_STREAMS" "$DISTORTION_BUFFER_KBPS")")"
+}
+
+# ---- what the checks read: one small function each
+
+# mem_kb MemTotal|MemAvailable|SwapTotal -> kB
+mem_kb() {
+  if [[ ! -r $BUFFER_MEMINFO ]]; then printf '0'; return; fi
+  awk -v k="$1:" '$1 == k {v = $2} END {print v + 0}' "$BUFFER_MEMINFO"
+}
+# cgroup_mem_max -> this machine's own memory limit in kB when it is a container that has one, else nothing
+cgroup_mem_max() {
+  local v
+  v=$(cat "$BUFFER_CGROUP/memory.max" 2>/dev/null || true)
+  if [[ $v =~ ^[0-9]+$ ]]; then printf '%s' $((v / 1024)); fi
+}
+# Docker bounds a container's memory through cgroup v2 and its memory controller.
+cgroup_v2() { [[ -f $BUFFER_CGROUP/cgroup.controllers ]]; }
+memory_controller() { grep -qw memory "$BUFFER_CGROUP/cgroup.controllers" 2>/dev/null; }
+# virt_kind -> kvm, lxc, openvz, none, …
+virt_kind() { systemd-detect-virt 2>/dev/null || true; }
+cpu_count() { nproc 2>/dev/null || echo 1; }
+# dir_fs dir -> the type of the filesystem the folder is on; dir_source dir -> the device it is on
+dir_fs() { findmnt -n -o FSTYPE -T "$1" 2>/dev/null || true; }
+dir_source() { findmnt -n -o SOURCE -T "$1" 2>/dev/null || true; }
+dir_free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 {v = $4} END {print v + 0}'; }
+# used_kb path… -> kB they take together; a path that is not there takes none
+used_kb() { { du -sk "$@" 2>/dev/null || true; } | awk '{s += $1} END {print s + 0}'; }
+# source_is_mmc device -> 0 when it is an SD card or eMMC, or sits on one (a partition, LVM, LUKS)
+source_is_mmc() {
+  if [[ ${1##*/} == mmcblk* ]]; then return 0; fi
+  [[ $(lsblk -nso NAME "$1" 2>/dev/null || true) == *mmcblk* ]]
+}
+# source_rotational device -> 1 for a spinning disk, 0 for an SSD, nothing when unknown. Shown, never decides.
+source_rotational() { { lsblk -nso ROTA "$1" 2>/dev/null || true; } | awk '{v = $1} END {print v}'; }
+# Filesystems a rolling window of video does not belong on: the network, FUSE, and memory dressed as a disk.
+buffer_bad_fs() {
+  case $1 in
+    nfs*|cifs|smb*|fuse*|9p|ceph|glusterfs|lustre|afs|ncpfs|davfs*|virtiofs|vboxsf|tmpfs|ramfs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# write_probe dir -> MB/s the folder takes: $BUFFER_PROBE_MB MB written and synced to the disk, twice, the worse
+# result. The data is one random block repeated, so a disk that compresses cannot flatter itself. It runs at low
+# I/O and CPU priority, and both files are gone when it ends, however it ends. Nothing when it could not run.
+write_probe() (
+  local dir=$1 block file i start end ms rate worst="" pre=()
+  block=$(mktemp) || exit 1
+  file="$dir/.write-test.$$"
+  trap 'rm -f -- "$block" "$file"' EXIT
+  head -c 1048576 /dev/urandom >"$block" || exit 1
+  if command -v ionice >/dev/null; then pre+=(ionice -c2 -n7); fi
+  if command -v nice >/dev/null; then pre+=(nice -n 19); fi
+  for _ in 1 2; do
+    start=$(date +%s%N)
+    for ((i = 0; i < BUFFER_PROBE_MB; i++)); do cat "$block"; done |
+      "${pre[@]}" dd of="$file" bs=1M iflag=fullblock conv=fdatasync status=none 2>/dev/null || exit 1
+    end=$(date +%s%N)
+    ms=$(((end - start) / 1000000))
+    if ((ms < 1)); then ms=1; fi
+    rate=$((BUFFER_PROBE_MB * 1000 / ms))
+    if [[ -z $worst ]] || ((rate < worst)); then worst=$rate; fi
+    rm -f -- "$file"
+  done
+  printf '%s' "$worst"
+)
+
+# buffer_check probe fresh: reads this server and sets, for each mode, the largest budget it may have: BUF_DISK_MB
+# and BUF_RAM_MB in MiB, 0 when the mode is refused, with the reason in BUF_DISK_WHY / BUF_RAM_WHY; the facts to
+# show are in BUF_FACTS. A mode that cannot hold one minute of one share at the bitrate cap is refused.
+#   probe 1: run the write test (never during a call); 0: the cheap checks only (the nightly run)
+#   fresh 1: nothing runs here yet, so memory is counted from the total; 0: from what is available now
+# Disk: at most half of the free space above a reserve of 2 GiB, the part of the chat files' and the client mirror's
+# budgets that is not filled yet, and room for the next copy of the data. Not on an SD card or eMMC, a network or
+# FUSE filesystem, a disk slower than $BUFFER_MIN_MBS MB/s, or with under 512 MB of memory.
+# Memory: at most a quarter of the memory counted on, leaving 512 MB. Not in an OpenVZ or LXC container, and not
+# where the kernel's memory controller is off while swap is on (the limit would not hold).
+buffer_check() {
+  local probe=$1 fresh=$2 dir="$DS_DIR/$BUFFER_DIR_NAME" kbps=${BUFFER_KBPS:-$DISTORTION_BUFFER_KBPS}
+  local fs src virt cpus total avail swap limit free reserve blobs mirror snaps room need rota cg swap_text
+  BUF_FACTS=() BUF_DISK_MB=0 BUF_DISK_WHY="" BUF_RAM_MB=0 BUF_RAM_WHY="" BUF_HINT="" BUF_PROBE=""
+  if ! [[ $kbps =~ ^[1-9][0-9]{2,4}$ ]] || ((kbps < 500 || kbps > 40000)); then kbps=20000; fi
+  need=$(buffer_mb_for 1 "$kbps" 60)
+
+  fs=$(dir_fs "$dir"); src=$(dir_source "$dir"); virt=$(virt_kind); cpus=$(cpu_count)
+  total=$(mem_kb MemTotal); avail=$(mem_kb MemAvailable); swap=$(mem_kb SwapTotal); limit=$(cgroup_mem_max)
+  if [[ -n $limit ]] && ((limit < total)); then total=$limit; fi
+  if [[ $fresh == 1 ]]; then avail=$((total - 1048576)); fi
+  if ((avail < 0)); then avail=0; fi
+  free=$(dir_free_kb "$dir")
+  # What the buffer holds right now is its own room.
+  if [[ $DISTORTION_BUFFER == disk ]]; then free=$((free + $(used_kb "$dir"))); fi
+  blobs=$(used_kb "$DS_DIR/data/gateway/chatblobs"); mirror=$(used_kb "$DS_DIR/data/p2p")
+  snaps=$(used_kb "${SNAP_DIRS[@]/#/$DS_DIR/}")
+  # 2 GiB for the system, and what take_snapshot asks for the next copy of the data.
+  reserve=$((2097152 + snaps * 12 / 10 + 524288))
+  if ((blobs < BUFFER_BLOB_KB)); then reserve=$((reserve + BUFFER_BLOB_KB - blobs)); fi
+  if ((mirror < BUFFER_MIRROR_KB)); then reserve=$((reserve + BUFFER_MIRROR_KB - mirror)); fi
+
+  rota=$(source_rotational "$src")
+  case $rota in 1) rota=", a spinning disk" ;; 0) rota=", an SSD" ;; *) rota="" ;; esac
+  if cgroup_v2; then
+    if memory_controller; then cg="cgroup v2"; else cg="cgroup v2 with the memory controller off"; fi
+  else cg="cgroup v1"; fi
+  if ((swap > 0)); then swap_text="$(mb_text $((swap / 1024))) of swap"; else swap_text="no swap"; fi
+  BUF_FACTS+=("Folder      $dir (${fs:-unknown} on ${src:-an unknown device}$rota)")
+  BUF_FACTS+=("Free disk   $(mb_text $((free / 1024))) free; $(mb_text $((reserve / 1024))) of that is kept for chat files, the client mirror, backups and the system")
+  BUF_FACTS+=("Memory      $(mb_text $((total / 1024))), of which $(mb_text $((avail / 1024))) can be counted on; $swap_text")
+  BUF_FACTS+=("System      $cpus CPU cores, virtualisation: ${virt:-unknown}, $cg")
+
+  if ! cgroup_v2; then
+    BUF_DISK_WHY="This system runs cgroup v1; Docker needs cgroup v2 to bound the buffer's memory."
+    BUF_RAM_WHY=$BUF_DISK_WHY
+    return 0
+  fi
+
+  room=$(((free - reserve) / 2048))
+  if source_is_mmc "$src"; then
+    BUF_DISK_WHY="${src:-The disk} is an SD card or eMMC: writing video to it all day wears it out."
+  elif buffer_bad_fs "$fs"; then
+    BUF_DISK_WHY="The folder is on $fs, which is a network, FUSE or memory filesystem."
+  elif ((avail < 524288)); then
+    BUF_DISK_WHY="Only $(mb_text $((avail / 1024))) of memory can be counted on; 512 MB are needed."
+  elif ((room < need)); then
+    if ((room < 0)); then room=0; fi
+    BUF_DISK_WHY="Half of the free disk above what is kept is $(mb_text "$room"); one minute of one share at $kbps kbit/s takes $(mb_text "$need")."
+    BUF_HINT="Counted for shares of up to $kbps kbit/s. A lower cap needs less room: BUFFER_KBPS=8000, for example."
+  elif [[ $probe != 1 ]]; then
+    BUF_DISK_MB=$room
+  elif ((free < (BUFFER_PROBE_MB + 1024) * 1024)); then
+    BUF_DISK_WHY="There is too little free disk to test how fast it writes."
+  elif livekit_busy; then
+    BUF_DISK_WHY="A call is live, and the disk's write test does not run during a call. Try again later."
+  else
+    say "  Testing how fast the disk takes writes (2 x $BUFFER_PROBE_MB MB; a few seconds) …"
+    BUF_PROBE=$(write_probe "$dir") || BUF_PROBE=""
+    if [[ -z $BUF_PROBE ]]; then
+      BUF_DISK_WHY="The write test could not run in $dir."
+    elif ((BUF_PROBE < BUFFER_MIN_MBS)); then
+      BUF_FACTS+=("Write test  $BUF_PROBE MB/s")
+      BUF_DISK_WHY="The disk took $BUF_PROBE MB/s in the write test; $BUFFER_MIN_MBS MB/s are needed."
+    else
+      BUF_FACTS+=("Write test  $BUF_PROBE MB/s")
+      BUF_DISK_MB=$room
+    fi
+  fi
+
+  room=$((avail / 4))
+  if ((avail - room < 524288)); then room=$((avail - 524288)); fi
+  room=$((room / 1024))
+  if [[ $virt == openvz || $virt == lxc* ]]; then
+    BUF_RAM_WHY="This is a container ($virt): its memory is counted by the host, so a buffer in memory cannot be bounded here."
+  elif ! memory_controller && ((swap > 0)); then
+    BUF_RAM_WHY="The kernel's memory controller is off and swap is on: the buffer's memory limit would not hold."
+    BUF_HINT="On a Raspberry Pi: add cgroup_enable=memory cgroup_memory=1 to /boot/firmware/cmdline.txt and reboot."
+  elif ((room < need)); then
+    if ((room < 0)); then room=0; fi
+    BUF_RAM_WHY="A quarter of the memory that can be counted on, leaving 512 MB, is $(mb_text "$room"); one minute of one share at $kbps kbit/s takes $(mb_text "$need")."
+  else
+    BUF_RAM_MB=$room
+  fi
+}
+
+# buffer_no strict message: a wish that cannot be met. `distortion buffer on` stops; the installer goes on without.
+buffer_no() {
+  if [[ $1 == 1 ]]; then die "$2"; fi
+  warn "$2 Buffered streaming stays off; 'sudo distortion buffer on' asks again."
+}
+
+buffer_intro() {
+  say "  People can share their screen as ${B}Buffered${R}: viewers see it about 10 seconds late, it does not freeze"
+  say "  on a poor connection, and they can pause and go back a few minutes. Voice is not delayed."
+  say "  For that this server keeps the last minutes of each such share (on disk or in memory), and deletes them"
+  say "  when the share ends. Whoever runs the server can read them while they are there."
+  say ""
+}
+
+# buffer_costs mode MiB streams kbps seconds: what the choice takes, in the operator's units.
+buffer_costs() {
+  local mode=$1 mb=$2 streams=$3 kbps=$4 window=$5 day name=""
+  # kbit/s x 125 bytes x 86400 s = kbps x 10.8 MB a day; an hour is kbps x 0.45 MB.
+  day=$((streams * kbps * 108 / 1000))
+  say "  ${B}What it takes${R}"
+  if [[ $mode == disk ]]; then
+    say "    Disk       $(mb_text "$mb") set aside in $DS_DIR/$BUFFER_DIR_NAME, and up to 256 MB of memory"
+    say "    Writing    up to $(tenths "$day") GB a day when shares run all 24 hours at the cap; $(tenths $((day / 6))) GB at 4 hours a day"
+  else
+    say "    Memory     up to $(mb_text $((mb + 128))), taken from everything else while shares run; nothing is written to disk"
+  fi
+  say "    Traffic    each viewer downloads up to $(tenths $((kbps * 45 / 10000))) GB per hour at $(tenths $((kbps / 100))) Mbit/s"
+  [[ -n $PROVIDER ]] || detect_provider
+  case $PROVIDER in
+    aws) name="AWS" ;;
+    gcp) name="Google Cloud" ;;
+    azure) name="Azure" ;;
+    oracle) name="Oracle Cloud" ;;
+  esac
+  if [[ -n $name ]]; then
+    warn "This server is at $name, where outgoing traffic is billed by the GB: every viewer's download is on your bill."
+  fi
+  say "    Viewers    at most $(buffer_viewers) of one share (4 per CPU core, 12 at most)"
+  say "    Delay      viewers see a buffered share about 10 seconds late and can go back $(window_text "$window"); the app says so to the person sharing"
+}
+
+# buffer_prompt strict -> 0 with BUF_MODE, BUF_MB, BUF_STREAMS, BUF_KBPS and BUF_WINDOW chosen; 1 when it stays off.
+# Shows what buffer_check found, then asks: where, how many shares at once, the bitrate cap, how far back. Every
+# question has a default and an environment variable (BUFFER, BUFFER_STREAMS, BUFFER_KBPS, BUFFER_WINDOW, BUFFER_MB).
+#   strict 1 (`distortion buffer on`): an answer that does not fit stops the command
+#   strict 0 (the installer): it warns and the install goes on without the feature
+buffer_prompt() {
+  local strict=$1 want=${BUFFER:-} unattended=0 line mode max why="" streams kbps w mb window def i given
+  local opts=() labels=()
+  if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then unattended=1; fi
+  case $want in ""|off|disk|ram) ;; *) die "BUFFER is off, disk or ram; '$want' is none of them." ;; esac
+
+  say "  ${B}This server${R}"
+  for line in "${BUF_FACTS[@]}"; do say "    $line"; done
+  if ((BUF_DISK_MB > 0)); then ok "On disk: yes, up to $(mb_text "$BUF_DISK_MB")"; else warn "On disk: no. $BUF_DISK_WHY"; fi
+  if ((BUF_RAM_MB > 0)); then ok "In memory: yes, up to $(mb_text "$BUF_RAM_MB")"; else warn "In memory: no. $BUF_RAM_WHY"; fi
+  if [[ -n $BUF_HINT ]]; then say "    $BUF_HINT"; fi
+  if ((BUF_DISK_MB == 0 && BUF_RAM_MB == 0)); then
+    buffer_no "$strict" "This server does not support buffered streaming."
+    return 1
+  fi
+  if [[ $want == disk ]] && ((BUF_DISK_MB == 0)); then buffer_no "$strict" "BUFFER=disk does not fit this server."; return 1; fi
+  if [[ $want == ram ]] && ((BUF_RAM_MB == 0)); then buffer_no "$strict" "BUFFER=ram does not fit this server."; return 1; fi
+
+  if [[ $strict == 0 ]]; then
+    def=n
+    if [[ -n $want ]]; then def=y; fi
+    confirm "Turn buffered streaming on?" "$def" || return 1
+  fi
+
+  if ((BUF_DISK_MB > 0 && BUF_RAM_MB > 0)); then
+    def=1
+    if [[ ${want:-$DISTORTION_BUFFER} == ram ]]; then def=2; fi
+    choose "Where should the buffer live?" "$def" \
+      "On disk (recommended: memory stays free for calls)" \
+      "In memory (nothing is written to disk; the memory is taken from everything else)"
+    if [[ $REPLY == 1 ]]; then mode=disk; else mode=ram; fi
+  elif ((BUF_DISK_MB > 0)); then mode=disk
+  else mode=ram; fi
+  if [[ $mode == disk ]]; then max=$BUF_DISK_MB; else max=$BUF_RAM_MB; fi
+
+  streams=${BUFFER_STREAMS:-$DISTORTION_BUFFER_STREAMS} kbps=${BUFFER_KBPS:-$DISTORTION_BUFFER_KBPS}
+  while :; do
+    ask "Buffered shares at once (they divide the buffer between them)" "$streams"; streams=$REPLY
+    ask "Highest bitrate of one share, in kbit/s (500 to 40000)" "$kbps"; kbps=$REPLY
+    why=""
+    if ! [[ $streams =~ ^[1-9][0-9]?$ ]] || ((streams > 64)); then
+      why="Shares at once is a number from 1 to 64, not '$streams'."; streams=1
+    elif ! [[ $kbps =~ ^[1-9][0-9]{2,4}$ ]] || ((kbps < 500 || kbps > 40000)); then
+      why="The bitrate is a number from 500 to 40000, not '$kbps'."; kbps=20000
+    elif (($(buffer_mb_for "$streams" "$kbps" 60) > max)); then
+      why="One minute of $streams shares at $kbps kbit/s takes $(mb_text "$(buffer_mb_for "$streams" "$kbps" 60)"); this server has $(mb_text "$max") for it."
+    fi
+    [[ -n $why ]] || break
+    if [[ $unattended == 1 ]]; then buffer_no "$strict" "$why"; return 1; fi
+    warn "$why"
+  done
+
+  given=${BUFFER_MB:-}
+  if [[ -n $given ]]; then
+    # The budget given outright: the window follows from it.
+    [[ $given =~ ^[1-9][0-9]*$ ]] || die "BUFFER_MB is a number of MiB, not '$given'."
+    mb=$given
+    window=$(buffer_window_for "$mb" "$streams" "$kbps")
+    if ((mb > max)); then buffer_no "$strict" "BUFFER_MB=$mb is more than this server has for it ($(mb_text "$max"))."; return 1; fi
+    if ((window < 60)); then buffer_no "$strict" "BUFFER_MB=$mb holds less than one minute of $streams shares at $kbps kbit/s."; return 1; fi
+  else
+    for w in 60 120 300 600; do
+      mb=$(buffer_mb_for "$streams" "$kbps" "$w")
+      if ((mb <= max)); then opts+=("$w"); labels+=("$(window_text "$w"): $(mb_text "$mb")"); fi
+    done
+    # The largest window that fits, unless one was asked for.
+    def=${#opts[@]}
+    given=${BUFFER_WINDOW:-}
+    if [[ -n $given ]]; then
+      case $given in 60|120|300|600) ;; *) die "BUFFER_WINDOW is 60, 120, 300 or 600 (seconds), not '$given'." ;; esac
+      if [[ " ${opts[*]} " != *" $given "* ]]; then
+        buffer_no "$strict" "BUFFER_WINDOW=$given does not fit: this server has $(mb_text "$max") for the buffer."; return 1
+      fi
+    fi
+    for i in "${!opts[@]}"; do
+      if [[ ${opts[$i]} == "${given:-$DISTORTION_BUFFER_WINDOW}" ]]; then def=$((i + 1)); fi
+    done
+    choose "How far back may viewers go? (and what it takes)" "$def" "${labels[@]}"
+    window=${opts[$((REPLY - 1))]}
+    mb=$(buffer_mb_for "$streams" "$kbps" "$window")
+  fi
+
+  buffer_costs "$mode" "$mb" "$streams" "$kbps" "$window"
+  confirm "Use these settings?" y || return 1
+  BUF_MODE=$mode BUF_MB=$mb BUF_STREAMS=$streams BUF_KBPS=$kbps BUF_WINDOW=$window
+}
+
+buffer_save() {
+  set_env_key DISTORTION_BUFFER_MB "$BUF_MB"
+  set_env_key DISTORTION_BUFFER_STREAMS "$BUF_STREAMS"
+  set_env_key DISTORTION_BUFFER_KBPS "$BUF_KBPS"
+  set_env_key DISTORTION_BUFFER_WINDOW "$BUF_WINDOW"
+  set_env_key DISTORTION_BUFFER "$BUF_MODE"
+}
+
+# buffer_offer: the installer's step, after prepare_dirs made the folder the checks read. A server that passes is
+# offered the feature; unattended it stays off unless BUFFER=disk or BUFFER=ram asks for it. An install that is
+# picked up again keeps what was chosen.
+buffer_offer() {
+  step "Buffered streaming (optional)"
+  if comp_wanted buffer; then ok "Chosen before: $(buffer_summary)"; return 0; fi
+  if [[ ${BUFFER:-} == off ]] || { [[ -z ${BUFFER:-} ]] && [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; }; then
+    say "  Off. 'sudo distortion buffer on' checks this server and turns it on later."
+    return 0
+  fi
+  buffer_intro
+  buffer_check 1 1
+  buffer_prompt 0 || return 0
+  buffer_save
+  ok "Buffered streaming: $(buffer_summary)"
+}
+
+# The buffer's part of compose.yml. It is under the profile `buffer`, which dc turns on only when the image is
+# pinned; it has no port on the host and no way out: its network is internal and shared with the gateway alone.
+buffer_service_yaml() {
+  local mb=$DISTORTION_BUFFER_MB store limit min_free
+  if [[ $DISTORTION_BUFFER == ram ]]; then
+    # The window lives in a memory disk of exactly the budget; the limit adds the service's own 128 MB.
+    store="    tmpfs:
+      - /data:size=${mb}m,uid=10001,gid=10001,mode=0700"
+    limit=$((mb + 128))
+    min_free=536870912
+  else
+    store="    volumes:
+      - $DS_DIR/$BUFFER_DIR_NAME:/data"
+    limit=256
+    min_free=1073741824
+  fi
+  cat <<EOF
+
+  # Buffered streaming: the last minutes of each buffered share, wiped when it ends and at every start. It holds no
+  # secret, reads no media and keeps nothing; the gateway alone talks to it.
+  buffer:
+    image: \${PIN_BUFFER:-none}
+    profiles: [buffer]
+    container_name: distortion-buffer
+    restart: unless-stopped
+    environment:
+      Buffer__Listen: 0.0.0.0:8097
+      Buffer__Dir: /data
+      Buffer__Mode: $DISTORTION_BUFFER
+      Buffer__Bytes: "$((mb * 1048576))"
+      Buffer__MaxStreams: "$DISTORTION_BUFFER_STREAMS"
+      Buffer__MaxKbps: "$DISTORTION_BUFFER_KBPS"
+      Buffer__MaxViewersPerShare: "$(buffer_viewers)"
+      Buffer__MinFreeBytes: "$min_free"
+$store
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, /usr/local/bin/distortion-buffer, healthcheck]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    # Calls come first: a sixteenth of LiveKit's CPU weight, and memory that cannot grow past its limit.
+    cpu_shares: 256
+    mem_limit: ${limit}m
+    memswap_limit: ${limit}m
+    pids_limit: 64
+    logging: *logging
+    networks: [buffer]
+EOF
+}
+
+# buffer_wait seconds -> 0 once the buffer's own health check passes
+buffer_wait() {
+  local t
+  for ((t = 0; t < $1; t += 5)); do
+    if container_ok distortion-buffer; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
+
+# buffer_status_json -> the service's /internal/status. It has no port on the host, so the request is made inside
+# its own container, with the shell the image has.
+buffer_status_json() {
+  timeout 10 docker exec distortion-buffer bash -c \
+    'exec 3<>/dev/tcp/127.0.0.1/8097 && printf "GET /internal/status HTTP/1.0\r\nHost: buffer\r\n\r\n" >&3 && cat <&3' 2>/dev/null |
+    tr -d '\r' | tail -n 1
+}
+json_text() { { grep -o "\"$1\":\"[^\"]*\"" || true; } | awk -F'"' 'NR == 1 {print $4}'; }
+json_number() { { grep -o "\"$1\":[0-9][0-9]*" || true; } | awk -F: 'NR == 1 {print $2}'; }
+
+# buffer_state -> one line: "ok, …" when it takes shares, else what is wrong
+buffer_state() {
+  local json state window
+  if [[ -z $(comp_pin buffer) ]]; then printf 'off for now: its image is not here yet (distortion update gets it)'; return; fi
+  if [[ $(docker inspect -f '{{.State.Status}}' distortion-buffer 2>/dev/null) != running ]]; then
+    printf 'not running (docker logs distortion-buffer)'; return
+  fi
+  json=$(buffer_status_json) || json=""
+  state=$(json_text state <<<"$json")
+  case $state in
+    ok)
+      window=$(json_number windowSeconds <<<"$json")
+      printf 'ok, a share started now gets %s' "$(window_text "${window:-0}")" ;;
+    refusing) printf 'refusing new shares: %s' "$(json_text reason <<<"$json")" ;;
+    *) printf 'running, but its status did not answer' ;;
+  esac
+}
+
+buffer_show() {
+  step "Buffered streaming"
+  if ! comp_wanted buffer; then
+    say "  Off. 'sudo distortion buffer on' checks this server and turns it on."
+    return 0
+  fi
+  local state json used where="on disk, in $DS_DIR/$BUFFER_DIR_NAME"
+  if [[ $DISTORTION_BUFFER == ram ]]; then where="in memory"; fi
+  say "  Mode      $where"
+  say "  Budget    $(mb_text "$DISTORTION_BUFFER_MB")"
+  say "  Shares    $DISTORTION_BUFFER_STREAMS at once, up to $DISTORTION_BUFFER_KBPS kbit/s each, at most $(buffer_viewers) viewers of one"
+  say "  Window    $(window_text "$(buffer_window_for "$DISTORTION_BUFFER_MB" "$DISTORTION_BUFFER_STREAMS" "$DISTORTION_BUFFER_KBPS")") back; viewers are about 10 seconds behind"
+  state=$(buffer_state)
+  if [[ $state == ok* ]]; then
+    ok "The service: $state"
+    json=$(buffer_status_json) || json=""
+    used=$(json_number usedBytes <<<"$json")
+    say "  In use    $(mb_text $((${used:-0} / 1048576)))"
+  else
+    warn "The service: $state"
+  fi
+  if [[ $DISTORTION_TLS == external ]]; then
+    say ""
+    say "  ${B}Your reverse proxy must accept request bodies of 16 MB on $GATEWAY_DOMAIN${R} (the pieces of a share are"
+    say "  uploaded through it). nginx: client_max_body_size 16m; Caddy and Traefik have no limit unless you set one."
+    say "  With a smaller limit buffered shares start and then show gaps."
+  fi
+}
+
+# buffer_remove: the container, what it held, the setting and the pin; then the gateway without the buffer.
+buffer_remove() {
+  local c
+  # shellcheck disable=SC2034 # read through write_pins' name reference
+  local -A pins=()
+  docker rm -f distortion-buffer >/dev/null 2>&1 || true
+  rm -rf -- "${DS_DIR:?}/$BUFFER_DIR_NAME"
+  set_env_key DISTORTION_BUFFER off
+  for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
+  pins[buffer]=""
+  write_pins pins
+  load_pins
+  render_all
+  prepare_dirs
+  dc up -d --remove-orphans >/dev/null 2>&1 || true
+  docker network rm distortion_buffer >/dev/null 2>&1 || true
+}
+
+buffer_on() {
+  lock_or_die
+  step "Buffered streaming"
+  if [[ $NOW == 0 ]] && livekit_busy; then
+    die "A call is live. Turning buffered streaming on restarts the gateway; 'distortion buffer on --now' does it anyway."
+  fi
+  prepare_dirs
+  buffer_intro
+  buffer_check 1 0
+  if ! buffer_prompt 1; then say "  Nothing was changed."; return 0; fi
+
+  # The image first: the setting is written only once the buffer can really run.
+  local pin c
+  # shellcheck disable=SC2034 # read through write_pins' name reference
+  local -A pins=()
+  step "Downloading"
+  pin=$(target_pin buffer) || die "$(comp_ref buffer) is not published on Docker Hub yet. Nothing was changed."
+  if quarantined "$pin"; then
+    die "The newest buffer image did not start on this server after an update; wait for a newer one. Nothing was changed."
+  fi
+  pull "$pin" || die "Could not download $pin. Nothing was changed."
+  ok "buffer"
+  for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
+  pins[buffer]=$pin
+  write_pins pins
+  load_pins
+  buffer_save
+  render_all
+  step "Starting"
+  dc up -d --remove-orphans >/dev/null
+  if ! buffer_wait 60; then
+    say "  The buffer's last lines:"
+    docker logs --tail 20 distortion-buffer 2>&1 | sed 's/^/    /' >&2 || true
+    buffer_remove
+    history_log "buffered streaming: the buffer did not start; turned off again"
+    die "The buffer did not start, so buffered streaming is off again. The server runs as before."
+  fi
+  wait_healthy 120 || warn "Not every service is healthy yet: $(unhealthy_list)"
+  ok "Buffered streaming is on: $(buffer_summary)"
+  history_log "buffered streaming on: $(buffer_summary)"
+  if [[ $DISTORTION_TLS == external ]]; then
+    warn "Your reverse proxy must accept request bodies of 16 MB on $GATEWAY_DOMAIN (nginx: client_max_body_size 16m)."
+  fi
+  say "  People are offered Buffered in the app once they sign in again or restart it."
+}
+
+buffer_off() {
+  lock_or_die
+  step "Buffered streaming"
+  if ! comp_wanted buffer && ! docker inspect distortion-buffer >/dev/null 2>&1; then ok "Already off"; return 0; fi
+  if comp_enabled buffer && [[ $NOW == 0 ]] && livekit_busy; then
+    die "A call is live. Turning buffered streaming off restarts the gateway; 'distortion buffer off --now' does it anyway."
+  fi
+  buffer_remove
+  wait_healthy 120 || warn "Not every service is healthy yet: $(unhealthy_list)"
+  ok "Buffered streaming is off; the buffer and what it held are removed"
+  history_log "buffered streaming off"
+}
+
+cmd_buffer() { # on|off|status
+  require_installed
+  case ${1:-status} in
+    on) buffer_on ;;
+    off) buffer_off ;;
+    status) buffer_show ;;
+    *) die "Usage: distortion buffer on | off | status" ;;
+  esac
+}
+
+# buffer_nightly: the nightly run cannot ask. It repeats the cheap checks (no write test) and writes one line in the
+# history when the budget that was chosen no longer fits this server, once, until it fits again. It never changes
+# the setting: the service itself lowers what it uses and refuses new shares when the room is gone.
+buffer_nightly() {
+  comp_wanted buffer || return 0
+  local max why mark="$DS_DIR/state/buffer-does-not-fit"
+  buffer_check 0 0
+  if [[ $DISTORTION_BUFFER == disk ]]; then max=$BUF_DISK_MB why=$BUF_DISK_WHY; else max=$BUF_RAM_MB why=$BUF_RAM_WHY; fi
+  if ((DISTORTION_BUFFER_MB <= max)); then rm -f "$mark"; return 0; fi
+  [[ ! -e $mark ]] || return 0
+  : >"$mark"
+  history_log "buffered streaming: the budget ($(mb_text "$DISTORTION_BUFFER_MB"), $DISTORTION_BUFFER) no longer fits this server (${why:-it has $(mb_text "$max") for it now}); 'distortion buffer on' chooses again"
 }
 
 # ================================================================ self install and the nightly timer
@@ -1666,9 +2323,10 @@ require_installed() {
 
 # do_update mode: manual|nightly|check -> 0 up to date or updated, 1 failed (rolled back)
 do_update() {
-  local mode=$1 c target cur changed=() snap
-  local -A next=()
-  for c in "${COMPONENTS[@]}"; do next[$c]=$(comp_pin "$c"); done
+  # changed: the parts every server runs; extra: the optional ones, which are handled on their own.
+  local mode=$1 c target cur changed=() extra=() kept=() snap
+  local -A next=() was=()
+  for c in "${COMPONENTS[@]}"; do next[$c]=$(comp_pin "$c"); was[$c]=${next[$c]}; done
 
   step "Checking Docker Hub for new images"
   while IFS= read -r c; do
@@ -1676,10 +2334,13 @@ do_update() {
     cur=$(comp_pin "$c")
     if [[ $target == "$cur" ]]; then ok "$c: up to date"
     elif quarantined "$target"; then warn "$c: ${target##*@sha256:} failed here before; skipped until a newer image"
-    else ok "$c: new image ${target##*:} (was ${cur##*:})"; changed+=("$c"); next[$c]=$target; fi
-  done < <(enabled_components)
+    else
+      ok "$c: new image ${target##*:} (was ${cur##*:})"; next[$c]=$target
+      if comp_optional "$c"; then extra+=("$c"); else changed+=("$c"); fi
+    fi
+  done < <(wanted_components)
 
-  if ((${#changed[@]} == 0)); then say "  Nothing to update."; return 0; fi
+  if ((${#changed[@]} + ${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
   if [[ $mode == check ]]; then say "  Run 'distortion update' to install."; return 0; fi
 
   if [[ $NOW == 0 ]] && livekit_busy; then
@@ -1695,6 +2356,27 @@ do_update() {
     pull "${next[$c]}" || die "Could not download ${next[$c]}. Nothing was changed."
     ok "$c"
   done
+  for c in "${extra[@]}"; do
+    if pull "${next[$c]}"; then ok "$c"; kept+=("$c")
+    else warn "$c: could not download ${next[$c]}; it stays as it is until the next update."; next[$c]=${was[$c]}; fi
+  done
+  extra=("${kept[@]}")
+
+  if ((${#changed[@]} == 0)); then
+    if ((${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
+    # Only an optional part changed. It holds nothing to copy, and nothing else gets a new image: compose restarts
+    # that part alone (and the gateway, the first time, to point it at the part). The pins of the last full update
+    # stay as they are for 'distortion rollback'.
+    step "Updating"
+    write_pins next
+    load_pins
+    render_all
+    dc up -d --remove-orphans >/dev/null 2>&1 || true
+    settle_optional was "${extra[@]}"
+    wait_healthy 120 || warn "Not every service is healthy after the update: $(unhealthy_list)"
+    docker image prune -f >/dev/null 2>&1 || true
+    return 0
+  fi
 
   step "Updating"
   stop_writers
@@ -1712,6 +2394,7 @@ do_update() {
   if wait_healthy 300; then
     ok "Updated: ${changed[*]}"
     history_log "updated ${changed[*]}: $(for c in "${changed[@]}"; do printf '%s ' "${next[$c]##*:}"; done)"
+    if ((${#extra[@]} > 0)); then settle_optional was "${extra[@]}"; fi
     docker image prune -f >/dev/null 2>&1 || true
     return 0
   fi
@@ -1719,15 +2402,86 @@ do_update() {
   warn "The new version did not become healthy (${changed[*]}; not ready: $(unhealthy_list)). Going back."
   for c in "${changed[@]}"; do echo "${next[$c]}" >>"$DS_DIR/state/quarantine"; done
   history_log "update failed, rolled back: ${changed[*]}"
+  # An optional part's new image was not tried on its own: going back, it counts as never installed.
+  for c in "${extra[@]}"; do printf -v "PIN_$(comp_var "$c")" '%s' "${was[$c]}"; done
   roll_back "$snap"
   return 1
 }
 
+# settle_optional name-of-the-previous-pins component…: an optional part that just got a new image is checked on its
+# own, for a minute. One that does not become healthy goes back to its previous image, or off when it had none, and
+# that digest is skipped from then on. Nothing else is touched.
+settle_optional() {
+  local -n _so_was=$1
+  shift
+  local c t good failed=()
+  # shellcheck disable=SC2034 # read through write_pins' name reference
+  local -A pins=()
+  for c in "$@"; do
+    good=0
+    for ((t = 0; t < 60; t += 5)); do
+      if container_ok "distortion-$c"; then good=1; break; fi
+      sleep 5
+    done
+    if [[ $good == 1 ]]; then
+      ok "Updated: $c"
+      history_log "updated $c: $(comp_pin "$c" | sed 's/.*://')"
+      continue
+    fi
+    printf '%s\n' "$(comp_pin "$c")" >>"$DS_DIR/state/quarantine"
+    if [[ -n ${_so_was[$c]:-} ]]; then
+      warn "$c did not become healthy with its new image; it goes back to the previous one."
+      history_log "update of $c failed: back on its previous image"
+    else
+      warn "$c did not become healthy; it stays off until a newer image is published."
+      history_log "$c did not start: off until a newer image"
+    fi
+    failed+=("$c")
+  done
+  ((${#failed[@]} > 0)) || return 0
+  for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
+  for c in "${failed[@]}"; do pins[$c]=${_so_was[$c]:-}; done
+  write_pins pins
+  load_pins
+  render_all
+  for c in "${failed[@]}"; do
+    if [[ -z ${_so_was[$c]:-} ]]; then docker rm -f "distortion-$c" >/dev/null 2>&1 || true; fi
+  done
+  dc up -d --remove-orphans >/dev/null 2>&1 || true
+}
+
+# keep_optional_pins name-of-the-pins-before: after the earlier pins came back. An optional part they do not name
+# (it was turned on since) keeps the image it ran, unless that image failed here; without one it is off, and says so.
+# The profile is never left on without a pin: comp_enabled reads the pin.
+keep_optional_pins() {
+  local -n _ko_before=$1
+  local c rewrite=0
+  # shellcheck disable=SC2034 # read through write_pins' name reference
+  local -A pins=()
+  for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
+  for c in "${OPTIONAL[@]}"; do
+    if ! comp_wanted "$c" || [[ -n ${pins[$c]} ]]; then continue; fi
+    if [[ -n ${_ko_before[$c]:-} ]] && ! quarantined "${_ko_before[$c]}"; then
+      pins[$c]=${_ko_before[$c]}; rewrite=1
+    else
+      warn "$c has no image to go back to: it is off until the next update finds one."
+      history_log "$c: off after going back (no image); the next update turns it on"
+      docker rm -f "distortion-$c" >/dev/null 2>&1 || true
+    fi
+  done
+  if [[ $rewrite == 1 ]]; then write_pins pins; load_pins; fi
+}
+
 roll_back() { # snapshot
+  local c
+  local -A before=()
+  # shellcheck disable=SC2034 # read through keep_optional_pins' name reference
+  for c in "${OPTIONAL[@]}"; do before[$c]=$(comp_pin "$c"); done
   stop_writers
   restore_snapshot "$1"
   mv "$DS_DIR/state/images.prev.env" "$DS_DIR/state/images.env"
   load_pins
+  keep_optional_pins before
   render_all
   dc up -d --remove-orphans >/dev/null 2>&1 || true
   if wait_healthy 300; then ok "Back on the previous version, with the data from before the update."
@@ -1774,6 +2528,7 @@ cmd_nightly() {
     do_update nightly || true
     mirror_fetch >/dev/null || true
   fi
+  buffer_nightly || true
   history_log "nightly done"
 }
 
@@ -1795,12 +2550,13 @@ cmd_rollback() {
   step "Go back to the version before the last update"
   say "  The data returns to $snap: anything written since that update is lost."
   confirm "Go back?" n || exit 0
-  # The images being left are skipped by later updates until a newer one is published.
+  # The images being left are skipped by later updates until a newer one is published. Not an optional part's: it
+  # is checked on its own after every update, and going back is not its fault.
   local c pin
   while IFS= read -r c; do
     pin=$(comp_pin "$c")
     if [[ -n $pin ]]; then printf '%s\n' "$pin" >>"$DS_DIR/state/quarantine"; fi
-  done < <(enabled_components)
+  done < <(required_components)
   history_log "manual rollback to $snap"
   roll_back "$DS_DIR/snapshots/$snap"
 }
@@ -1995,6 +2751,12 @@ cmd_status() {
   fi
   say ""
   if curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1; then ok "Gateway ready"; else warn "Gateway not ready"; fi
+  if comp_wanted buffer; then
+    local buffer
+    buffer=$(buffer_state)
+    if [[ $buffer == ok* ]]; then ok "Buffered streaming: $(buffer_summary); $buffer"
+    else warn "Buffered streaming: $(buffer_summary); $buffer"; fi
+  fi
   local mirror
   if mirror=$(mirror_fetch); then ok "Client mirror: $mirror    (page: https://$GATEWAY_DOMAIN/download)"
   else warn "Client mirror: not answering (an older p2p image, or p2p is down)"; fi
@@ -2021,7 +2783,7 @@ cmd_uninstall() {
     /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer
   systemctl daemon-reload >/dev/null 2>&1 || true
   if [[ -f $DS_DIR/compose.yml && -f $DS_DIR/state/images.env ]]; then
-    DISTORTION_TLS=caddy dc down --remove-orphans >/dev/null 2>&1 || true
+    DS_ALL_PROFILES=1 dc down --remove-orphans >/dev/null 2>&1 || true
   fi
   local ids
   ids=$(docker ps -aq --filter "label=com.docker.compose.project=distortion" 2>/dev/null || true)
@@ -2088,6 +2850,9 @@ closing() {
     say "    $GATEWAY_DOMAIN → http://127.0.0.1:8082   (HTTP/1.1 and WebSockets)"
     say "    $LIVEKIT_DOMAIN → http://127.0.0.1:7880   (HTTP/1.1 and WebSockets)"
     say "    $TURN_DOMAIN → TLS terminated, then raw TCP to 127.0.0.1:5349"
+    if comp_wanted buffer; then
+      say "  Buffered streaming: it must also accept request bodies of 16 MB on $GATEWAY_DOMAIN."
+    fi
     say ""
   fi
   say "  distortion status      what is running"
@@ -2104,6 +2869,21 @@ first_pins() {
   load_pins
   while IFS= read -r c; do
     pin=$(comp_pin "$c")
+    if comp_optional "$c"; then
+      # Without its image the part is off, and the server installs as if it had not been asked for.
+      if [[ -z $pin ]] && ! pin=$(target_pin "$c"); then
+        warn "$c: $(comp_ref "$c") is not published yet. It stays off; an update turns it on once it is."
+        continue
+      fi
+      if ! pull "$pin"; then
+        warn "$c: could not download $pin. It stays off; an update tries again."
+        continue
+      fi
+      # shellcheck disable=SC2034
+      pins[$c]=$pin
+      ok "$c"
+      continue
+    fi
     if [[ -z $pin ]]; then
       pin=$(target_pin "$c") ||
         die "$(comp_ref "$c") is not published on Docker Hub yet. Nothing was started; your answers are saved in $DS_DIR/.env and are reused when you run this again."
@@ -2117,7 +2897,7 @@ first_pins() {
     # shellcheck disable=SC2034
     pins[$c]=$pin
     ok "$c"
-  done < <(enabled_components)
+  done < <(wanted_components)
   write_pins pins
   load_pins
 }
@@ -2164,6 +2944,7 @@ cmd_install() {
   host_tuning
   offer_baseline
   prepare_dirs
+  buffer_offer
   first_pins
   render_all
   step "Starting"
@@ -2171,6 +2952,10 @@ cmd_install() {
   mark_livekit_ip
   if wait_healthy 300; then ok "All services healthy"
   else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
+  if comp_enabled buffer; then
+    if buffer_wait 60; then ok "Buffered streaming is on ($(buffer_summary))"
+    else warn "The buffer did not start; buffered streaming is not offered until it does. See: distortion buffer status"; fi
+  fi
   history_log "installed"
   install_self
   install_timer
@@ -2227,6 +3012,9 @@ After installing (as root):
   distortion tune                show and apply the server-wide network settings for calls
   distortion ipwatch             follow a change of the public address (run by a timer when turned on)
   distortion autoupdate on|off|time HH:MM [Zone]
+  distortion buffer on|off|status
+                                 buffered streaming: check this server and turn it on, turn it off, or show it;
+                                 on and off restart the gateway, so they refuse during a call unless --now
   distortion apply               rewrite the configuration from $DS_DIR/.env and restart what changed
   distortion self-update         get the newest version of this script
   distortion optimize [options]  preview/apply VPS tuning (see optimize --help)
@@ -2245,9 +3033,9 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --now) NOW=1 ;;
       -h|--help|help) usage; return ;;
-      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune)
+      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune|buffer)
         if [[ ${#rest[@]} == 0 && $cmd == install && $arg != install ]]; then cmd=$arg; else rest+=("$arg"); fi ;;
-      *) if [[ $cmd == autoupdate ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
+      *) if [[ $cmd == autoupdate || $cmd == buffer ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
     esac
   done
   trap 'on_error $LINENO' ERR
@@ -2256,6 +3044,11 @@ main() {
     install|rollback|uninstall|self-update|export-keys|tune)
       if [[ $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
         die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
+      fi ;;
+    buffer)
+      # Only "on" asks; "off" and "status" run anywhere.
+      if [[ ${rest[0]:-} == on && $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
+        die "No terminal to ask questions in. Run it from a terminal, or add --yes with BUFFER=disk or BUFFER=ram (see README)."
       fi ;;
   esac
   if [[ $cmd == install ]]; then say "${B}Distortion self-host${R} ${DIM}($SCRIPT_VERSION, images :$DS_TAG → $DS_DIR)${R}"; fi
@@ -2274,6 +3067,7 @@ main() {
     ipwatch) cmd_ipwatch ;;
     export-keys) cmd_export_keys ;;
     tune) cmd_tune ;;
+    buffer) cmd_buffer "${rest[@]}" ;;
   esac
 }
 
