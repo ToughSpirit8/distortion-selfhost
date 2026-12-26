@@ -238,6 +238,44 @@ A stream that finishes takes no new video: its viewers watch what is stored to t
 
 The buffer is updated with the rest of the server, but on its own terms: if its new image doesn't start, only the buffer goes back to its previous one, and the server's update stands. A new buffer image restarts the buffer, which ends the streams that run at that moment; the app of the person sharing starts a new stream by itself. Each night the server checks that the disk you dedicated is still no more than what is free for it. If it is more, it writes a line to the update history and leaves your setting alone. The service itself uses less while the disk is fuller, and takes no new streams when the room is gone.
 
+## Traffic limits (optional)
+
+Many hosting providers, and many home connections, limit the traffic of a month. A Distortion server can use a lot of it: screen shares in high quality, buffered streams, and new versions of the app that servers pass on to each other. You can give the server two limits, and it counts its own traffic against them:
+
+| Limit | When it is reached | Until |
+|---|---|---|
+| **Daily** (by default a tenth of the monthly one) | Calls go on as usual. Screen shares are limited to 720p at 30 fps, and the server stops passing new app versions on to other servers. People see a notice on the server's page | The next day |
+| **Monthly** (your provider's limit) | At 98 % of it the server goes on **standby**: no calls, no chat, nothing is sent. The app tells people that the server is on standby and until when. Accounts and messages are kept | Your provider's month starts again |
+
+The daily limit is there so that a few busy days don't use up the whole month.
+
+**The installer asks at the end, once the server runs.** It recognises the larger hosting providers and suggests their usual monthly limit. Check the number against your own plan: plans differ, and the suggestion is only a starting point.
+
+```
+==> Traffic limits (optional)
+  Hetzner Cloud includes 20 TB a month in Europe; in Ashburn, Hillsboro and Singapore 0.5 to 8 TB, by plan ...
+  Your provider's monthly traffic limit, such as 500 GB or 2 TB (none: no limit): 20 TB
+  Daily limit, which keeps some of the month for its last days (none: no daily limit): 2 TB
+  Day of the month your provider's month starts on (1-28): 1
+```
+
+Sizes are whole gigabytes or terabytes (`500 GB`, `2 TB`, `1.5 TB`); `none` leaves a limit out. For a provider the installer does not recognise, and for a home connection, it also asks what the provider counts: both directions (the safe answer) or outgoing traffic only.
+
+How it counts:
+
+- Once a minute the server reads the traffic counters of its public network interface. That is all traffic of the machine on that interface, not only Distortion's. Counting starts when you set the limits: what the server used earlier in the month is not known to it.
+- A day and a month are counted in the time zone of the nightly update. The month starts on the day you gave.
+- Standby begins at 98 %, not 100 %: up to a minute passes between two readings, and your provider may round differently. If your provider's bill matters to the last gigabyte, set the monthly limit a little lower.
+- Other servers on the same account share one allowance at some providers (DigitalOcean, Vultr, Akamai). This server only knows its own traffic: give it its share.
+
+```sh
+sudo distortion traffic status   # what was used today and this month, and what holds now
+sudo distortion traffic set      # ask again: change or add the limits
+sudo distortion traffic off      # no limits; a server on standby starts again
+```
+
+`distortion status` shows the same line. Raising the monthly limit with `traffic set` ends a standby at once.
+
 ## Commands
 
 After installing, run these as root (`sudo`):
@@ -254,11 +292,12 @@ After installing, run these as root (`sudo`):
 | `distortion ipwatch` | Follow a change of the public address. A timer runs it when address watching is on |
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
 | `distortion buffer on` / `off` / `status` | Buffered streaming: check the server and turn it on or change how much disk it may use, turn it off, or show it (see above) |
+| `distortion traffic status` / `set` / `off` | Traffic limits: show what was used and what holds now, ask for the limits again, or remove them (see above) |
 | `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
 | `distortion self-update` | Get the newest version of this script, then run `distortion apply` (the nightly run and `distortion update` do this on their own) |
 | `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name |
 
-If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again. On a server that is fully installed, the install command brings it up to the newest script instead: it replaces the `distortion` command, writes the new configuration, restarts what changed and offers [buffered streaming](#buffered-streaming-optional) where it is off.
+If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again. On a server that is fully installed, the install command brings it up to the newest script instead: it replaces the `distortion` command, writes the new configuration, restarts what changed, and offers [buffered streaming](#buffered-streaming-optional) where it is off and [traffic limits](#traffic-limits-optional) where it has not asked before.
 
 ## Using your own reverse proxy
 
@@ -299,6 +338,10 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `BUFFER` | Buffered streaming: `on` or `off`. Without it, `--yes` turns the feature on where the server qualifies. `BUFFER=off` declines. A server that doesn't qualify installs without it |
 | `BUFFER_GB` | The disk buffered streams may use, in whole GiB, from 1 to what is free (default: half of what is free). An amount out of that range leaves the feature off, and the installer says why |
 | `BUFFER_MEM_MB` | The buffer's memory limit in MiB, 256 or more, in place of 80 % of the memory that is unused. It is still lowered to the disk amount plus 256 MiB |
+| `TRAFFIC_MONTH_GB` | Your provider's monthly traffic limit, such as `500`, `"500 GB"` or `"2 TB"`. Without it, `--yes` sets no traffic limits |
+| `TRAFFIC_DAY_GB` | The daily limit (default: a tenth of the monthly one); `none` for no daily limit |
+| `TRAFFIC_COUNT` | `out` (outgoing traffic only) or `both`. Default: `out` for a hosting provider the installer recognises, else `both` |
+| `TRAFFIC_RESET_DAY` | The day of the month your provider's month starts on, 1 to 28 (default 1) |
 | `TLS_MODE` | `caddy` (default: Distortion handles HTTPS) or `external` (your proxy) |
 | `AUTO_UPDATE` | `true` (default) or `false` |
 | `UPDATE_TIME`, `UPDATE_TZ` | Nightly time, e.g. `05:00` and `Europe/Berlin` |
@@ -314,7 +357,8 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 | `/opt/distortion/data/` | Accounts, messages, files |
 | `/opt/distortion/data/buffer/` | Buffered streaming: the encrypted pieces of the streams that run. A stream's pieces go when it ends, and everything at every start; never backed up |
 | `/opt/distortion/snapshots/` | Nightly and pre-update copies of the data |
-| `/opt/distortion/state/` | Image pins, update history (`history.log`), skipped images |
+| `/opt/distortion/state/` | Image pins, update history (`history.log`), skipped images, the traffic counted so far |
+| `/opt/distortion/traffic/` | Traffic limits: what holds now, for the gateway and the release service to read |
 | `/opt/distortion/compose.yml`, `config/` | Generated by the script; your changes are replaced |
 
 ## Troubleshooting
