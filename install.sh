@@ -12,7 +12,7 @@
 #   distortion buffer on | off | status     buffered streaming (optional; only on servers that pass its checks)
 #
 # How updates work: every component is an image on Docker Hub, followed by its tag:
-#   docker.io/toughspirit/distortion-{gateway,p2p,buffer}:main   (DS_TAG=develop for test servers); the chat key
+#   docker.io/toughspirit/distortion-{gateway,p2p,gifs,buffer}:main   (DS_TAG=develop for test servers); the chat key
 #   holder runs the gateway's image (command keyholder) and enrols itself once the owner has registered; the buffer
 #   (buffered streaming) is optional and runs only where the owner turned it on
 #   evoluhq/relay, livekit/livekit-server, livekit/caddyl4 at the fixed versions production runs
@@ -37,12 +37,12 @@ DS_TAG="${DS_TAG:-main}"
 # (BitTorrent between servers; only what the release key signed is taken or served).
 SWARM_PORT=6881
 # Images to pin. The chat key holder runs the gateway's image (command keyholder), so it updates with the gateway.
-COMPONENTS=(gateway chat-relay p2p livekit caddy buffer)
+COMPONENTS=(gateway chat-relay p2p gifs livekit caddy buffer)
 # Parts a server works without. One that cannot be found, downloaded or started warns and stays off: it never stops
 # an install, an update or a rollback, and it does not count for the server's health.
-OPTIONAL=(buffer)
+OPTIONAL=(buffer gifs)
 # Containers that write data: stopped for a cold copy of it.
-WRITERS=(gateway chat-relay p2p keyholder)
+WRITERS=(gateway chat-relay p2p gifs keyholder)
 
 ASSUME_YES=0
 HAVE_TTY=0
@@ -255,6 +255,7 @@ comp_profile() {
   case $1 in
     caddy) printf 'tls' ;;
     buffer) printf 'buffer' ;;
+    gifs) printf 'gifs' ;;
   esac
 }
 wanted_components() { local c; for c in "${COMPONENTS[@]}"; do if comp_wanted "$c"; then printf '%s\n' "$c"; fi; done; }
@@ -1132,7 +1133,7 @@ summary() {
   say "  Server    $NODE_PUBLIC_IP on $RTC_INTERFACE$nat"
   say "  HTTPS     $https"
   say "  Updates   $updates"
-  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p,buffer}:$DS_TAG"
+  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p,gifs,buffer}:$DS_TAG"
   say "  Files     $DS_DIR"
   confirm "Install now?" y || die "Cancelled. Nothing was installed; $DS_DIR/.env is kept for next time."
 }
@@ -1415,6 +1416,17 @@ render_compose() {
   # Buffered streaming: the gateway is pointed at the buffer, and joins its network, only while the buffer can run
   # (turned on and its image pinned). It never waits for it: with the buffer down it answers 503 for buffered streams.
   local buffer_env="" buffer_net="" buffer_service=""
+  # GIFs and stickers: the gateway is pointed at the gifs service, and joins its network, only while that service
+  # can run (its image is pinned). It was part of the gateway until 2026-12-26: a gateway image from before that
+  # ignores the line and serves GIFs itself, from the same folder. A newer gateway without the service shows no
+  # GIFs and works otherwise.
+  local gifs_env="" gifs_net="" gifs_service
+  gifs_service=$(gifs_service_yaml)
+  if comp_enabled gifs; then
+    gifs_env="      Gifs__ServiceUrl: http://gifs:8098
+"
+    gifs_net=", gifs"
+  fi
   if comp_enabled buffer; then
     buffer_env="      BufferedShare__ServiceUrl: http://buffer:8097
 "
@@ -1479,7 +1491,7 @@ services:
       Discovery__ServiceUrl: http://p2p:8090
       Discovery__ServiceStatusUrl: http://p2p:8091/internal/status
       Discovery__InternalListen: 0.0.0.0:8083
-${buffer_env}      Network__TrustedProxies__0: 172.16.0.0/12
+${gifs_env}${buffer_env}      Network__TrustedProxies__0: 172.16.0.0/12
     volumes:
       - $DS_DIR/data/gateway:/app/data
       - $DS_DIR/secrets:/app/secrets
@@ -1490,7 +1502,7 @@ $binds
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     logging: *logging
-    networks: [default, chat, keyholder$buffer_net]
+    networks: [default, chat, keyholder$gifs_net$buffer_net]
     depends_on: [chat-relay]
 
   chat-relay:
@@ -1546,6 +1558,8 @@ ${swarm_ports}    volumes:
     pids_limit: 128
     logging: *logging
     networks: [default]
+
+$gifs_service
 
   livekit:
     image: \${PIN_LIVEKIT:?run distortion update}
@@ -1614,6 +1628,9 @@ networks:
   # Gateway <-> key holder only.
   keyholder:
     internal: true
+  # Gateway <-> gifs only: the service believes whoever reaches it.
+  gifs:
+    internal: true
   # Gateway <-> buffer only (made only while the buffer runs).
   buffer:
     internal: true
@@ -1622,13 +1639,43 @@ EOF
   mv "$DS_DIR/compose.yml.new" "$DS_DIR/compose.yml"
 }
 
+# The gifs service: GIFs and stickers (the providers, each person's library and the shared files). Only the gateway
+# reaches it (the `gifs` network); it reaches the GIF providers through `default`. Its folder is the one the
+# gateway kept GIFs in, so nothing is moved and the snapshots of data/gateway keep covering it; same user (1654).
+gifs_service_yaml() {
+  cat <<EOF
+  gifs:
+    image: \${PIN_GIFS:-none}
+    profiles: [gifs]
+    container_name: distortion-gifs
+    restart: unless-stopped
+    environment:
+      Gifs__GifsDir: /data
+      Gifs__Listen: 0.0.0.0:8098
+    volumes:
+      - $DS_DIR/data/gateway/gifs:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 128
+    logging: *logging
+    networks: [gifs, default]
+EOF
+}
+
 prepare_dirs() {
   local d
-  for d in data/gateway data/relay data/keyholder data/p2p data/caddy "$BUFFER_DIR_NAME" secrets claims snapshots state config; do
+  for d in data/gateway data/gateway/gifs data/relay data/keyholder data/p2p data/caddy "$BUFFER_DIR_NAME" secrets claims snapshots state config; do
     mkdir -p "$DS_DIR/$d"
   done
   # The gateway and the key holder run as uid 1654: claims/ is the one folder they share.
   chown 1654:1654 "$DS_DIR/data/gateway" "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder"
+  # The gifs service runs as the gateway's user, on the folder the gateway kept GIFs in (it may hold files already).
+  chown 1654:1654 "$DS_DIR/data/gateway/gifs"
   chown 1000:1000 "$DS_DIR/data/relay"
   chown 10001:10001 "$DS_DIR/data/p2p"
   # The buffer (uid 10001) keeps the encrypted pieces of buffered streams in here: nobody else may look.
