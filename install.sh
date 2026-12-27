@@ -5,11 +5,12 @@
 #   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash
 #
 # Run on a server that is installed, it brings that server up to this script: the command, the configuration, and
-# the offer of buffered streaming where it is off.
+# the offers of buffered streaming and of traffic limits where they were not answered yet.
 #
 # After installing, the same script is /usr/local/bin/distortion:
 #   distortion status | update | check | rollback | backup | autoupdate | apply | self-update | export-keys | uninstall
 #   distortion buffer on | off | status     buffered streaming (optional; only on servers that pass its checks)
+#   distortion traffic status | set | off  the traffic limits of a month and a day (optional)
 #
 # How updates work: every component is an image on Docker Hub, followed by its tag:
 #   docker.io/toughspirit/distortion-{gateway,p2p,gifs,buffer}:main   (DS_TAG=develop for test servers); the chat key
@@ -25,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-25.5"
+SCRIPT_VERSION="2026-12-27.2"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -177,6 +178,10 @@ DISTORTION_IP_WATCH=off DISTORTION_DUCKDNS_NAME="" DISTORTION_DUCKDNS_TOKEN="" D
 # Buffered streaming: on or off; the disk dedicated to streams, the memory limit of the service and its write-behind
 # queue, all in MiB.
 DISTORTION_BUFFER=off DISTORTION_BUFFER_MB="" DISTORTION_BUFFER_MEM_MB="" DISTORTION_BUFFER_QUEUE_MB=""
+# Traffic limits: the month's and the day's in whole GB (empty: none), what counts (out or both), the day of the
+# month the provider's month starts on, and the interface counted (empty: RTC_INTERFACE).
+DISTORTION_TRAFFIC_MONTH_GB="" DISTORTION_TRAFFIC_DAY_GB="" DISTORTION_TRAFFIC_COUNT="" DISTORTION_TRAFFIC_RESET_DAY=""
+DISTORTION_TRAFFIC_IFACE=""
 
 # load_kv file: KEY=VALUE lines into variables, only the names this script writes. Values are never evaluated.
 load_kv() {
@@ -389,6 +394,9 @@ stack_up() {
   required_up "$@" || return 1
   if ! optional_up; then optional_drop "${OPTIONAL_FAILED[@]}"; fi
   buffer_tidy
+  # A server on standby (its month's traffic limit is reached) keeps LiveKit, distortion-p2p and the buffer stopped,
+  # whatever started them: an update, `distortion apply`, a rollback.
+  if traffic_standby; then traffic_hold; fi
 }
 
 container_ok() {
@@ -410,11 +418,17 @@ keyholder_state() {
   else printf 'setting itself up (docker logs distortion-keyholder if this lasts)'; fi
 }
 
+# What standby stops on purpose (traffic_held) does not count: an update on a server in standby must not roll back
+# because LiveKit is down.
 stack_healthy() {
   local c
-  while IFS= read -r c; do container_ok "distortion-$c" || return 1; done < <(required_components)
+  while IFS= read -r c; do
+    if traffic_held "$c"; then continue; fi
+    container_ok "distortion-$c" || return 1
+  done < <(required_components)
   keyholder_running || return 1
   curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1 || return 1
+  if traffic_held livekit; then return 0; fi
   curl -fsS --max-time 5 http://127.0.0.1:7880/ >/dev/null 2>&1 || return 1
 }
 
@@ -429,7 +443,10 @@ wait_healthy() {
 
 unhealthy_list() {
   local c out=()
-  while IFS= read -r c; do container_ok "distortion-$c" || out+=("$c"); done < <(required_components)
+  while IFS= read -r c; do
+    if traffic_held "$c"; then continue; fi
+    container_ok "distortion-$c" || out+=("$c")
+  done < <(required_components)
   keyholder_running || out+=(keyholder)
   printf '%s' "${out[*]:-}"
 }
@@ -1114,6 +1131,12 @@ write_env() {
     echo "DISTORTION_BUFFER_MB=$DISTORTION_BUFFER_MB"
     echo "DISTORTION_BUFFER_MEM_MB=$DISTORTION_BUFFER_MEM_MB"
     echo "DISTORTION_BUFFER_QUEUE_MB=$DISTORTION_BUFFER_QUEUE_MB"
+    # Traffic limits; changed with: distortion traffic set | off
+    echo "DISTORTION_TRAFFIC_MONTH_GB=$DISTORTION_TRAFFIC_MONTH_GB"
+    echo "DISTORTION_TRAFFIC_DAY_GB=$DISTORTION_TRAFFIC_DAY_GB"
+    echo "DISTORTION_TRAFFIC_COUNT=$DISTORTION_TRAFFIC_COUNT"
+    echo "DISTORTION_TRAFFIC_RESET_DAY=$DISTORTION_TRAFFIC_RESET_DAY"
+    echo "DISTORTION_TRAFFIC_IFACE=$DISTORTION_TRAFFIC_IFACE"
   } >"$DS_DIR/.env.new"
   chmod 600 "$DS_DIR/.env.new"
   mv "$DS_DIR/.env.new" "$DS_DIR/.env"
@@ -1491,11 +1514,14 @@ services:
       Discovery__ServiceUrl: http://p2p:8090
       Discovery__ServiceStatusUrl: http://p2p:8091/internal/status
       Discovery__InternalListen: 0.0.0.0:8083
+      # The traffic limits (distortion traffic): what holds now, written by the host every minute.
+      Traffic__StateFile: /app/traffic/state.json
 ${gifs_env}${buffer_env}      Network__TrustedProxies__0: 172.16.0.0/12
     volumes:
       - $DS_DIR/data/gateway:/app/data
       - $DS_DIR/secrets:/app/secrets
       - $DS_DIR/claims:/app/claims
+      - $DS_DIR/$TRAFFIC_DIR_NAME:/app/traffic:ro
 $hosts
     ports:
 $binds
@@ -1540,6 +1566,8 @@ $binds
       P2p__InternalListen: 0.0.0.0:8091
       P2p__Dht__Mode: announce
       P2p__GatewayCardUrl: http://gateway:8083/internal/discovery/card
+      # The traffic limits: while one is reached the release swarm gives other servers nothing.
+      P2p__TrafficStateFile: /traffic/state.json
       # Client mirror (Stable desktop releases spread peer to peer): current and previous release of each platform,
       # about 0.4 GB today; older blobs are deleted on every pass.
       P2p__Updates__MaxBytes: "1073741824"
@@ -1548,6 +1576,7 @@ $swarm_env
       Network__TrustedProxies__0: 172.16.0.0/12
 ${swarm_ports}    volumes:
       - $DS_DIR/data/p2p:/data
+      - $DS_DIR/$TRAFFIC_DIR_NAME:/traffic:ro
     read_only: true
     tmpfs:
       - /tmp:size=8m,mode=1777
@@ -1669,7 +1698,7 @@ EOF
 
 prepare_dirs() {
   local d
-  for d in data/gateway data/gateway/gifs data/relay data/keyholder data/p2p data/caddy "$BUFFER_DIR_NAME" secrets claims snapshots state config; do
+  for d in data/gateway data/gateway/gifs data/relay data/keyholder data/p2p data/caddy "$BUFFER_DIR_NAME" "$TRAFFIC_DIR_NAME" secrets claims snapshots state config; do
     mkdir -p "$DS_DIR/$d"
   done
   # The gateway and the key holder run as uid 1654: claims/ is the one folder they share.
@@ -1680,6 +1709,9 @@ prepare_dirs() {
   chown 10001:10001 "$DS_DIR/data/p2p"
   # The buffer (uid 10001) keeps the encrypted pieces of buffered streams in here: nobody else may look.
   chown 10001:10001 "$DS_DIR/$BUFFER_DIR_NAME"
+  # The traffic state the gateway and distortion-p2p read: root writes it, they only read (mounted read-only).
+  chown 0:0 "$DS_DIR/$TRAFFIC_DIR_NAME"
+  chmod 755 "$DS_DIR/$TRAFFIC_DIR_NAME"
   chmod 700 "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder" "$DS_DIR/snapshots" "$DS_DIR/state" \
     "$DS_DIR/$BUFFER_DIR_NAME"
 }
@@ -2337,6 +2369,505 @@ buffer_nightly() {
 
 # ================================================================ self install and the nightly timer
 
+# ================================================================ traffic limits (optional)
+
+# Many hosters, and many home connections, cap the traffic of a month; a server that streams in high quality and
+# passes releases on to other servers can reach that cap. The owner may give two limits:
+#   - the month's (the provider's): at TRAFFIC_STANDBY_PCT of it the server goes on standby until the provider's
+#     month starts again. LiveKit, distortion-p2p and the buffer are stopped; the gateway stays up only to tell
+#     clients that the server is on standby and until when.
+#   - the day's (a tenth of the month's by default), which spreads the month's traffic over the month: past it
+#     calls go on, a stream is held to 720p at 30 fps and the release swarm gives nothing, until the next day.
+# The host counts, because LiveKit and Caddy run on the host's network: `distortion traffic tick` (a systemd timer,
+# every minute) reads the public interface's counters, adds what moved to the day and the month, and writes what
+# holds now to $DS_DIR/traffic/state.json, which the gateway and distortion-p2p read (mounted read-only). A state
+# carries its own end, so a server whose timer died opens again by itself.
+# Sizes are whole decimal GB (10^9 bytes), the smaller of the two units a provider may mean.
+TRAFFIC_DIR_NAME=traffic
+TRAFFIC_HELD=(livekit p2p buffer)   # stopped while the server is on standby
+TRAFFIC_STANDBY_PCT=98              # the minute between two readings and the provider's own rounding need room
+TRAFFIC_GB=1000000000
+# Where the counters are read; the tests point it elsewhere.
+TRAFFIC_SYS=${TRAFFIC_SYS:-/sys/class/net}
+# What `traffic_load` reads and `traffic_advance` moves on: the last counters and their interface, the month and
+# the day being counted with their bytes, and what holds now with its end.
+TR_RX="" TR_TX="" TR_IFACE="" TR_MONTH="" TR_MONTH_BYTES=0 TR_DAY="" TR_DAY_BYTES=0 TR_STATE=normal TR_UNTIL=0 TR_UNTIL_DAY=""
+
+# traffic_gb setting -> the whole GB it says, 0 when it says none
+traffic_gb() { if [[ $1 =~ ^[1-9][0-9]{0,7}$ ]]; then printf '%s' "$1"; else printf 0; fi; }
+traffic_enabled() { [[ $(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") != 0 || $(traffic_gb "$DISTORTION_TRAFFIC_DAY_GB") != 0 ]]; }
+traffic_iface() { printf '%s' "${DISTORTION_TRAFFIC_IFACE:-$RTC_INTERFACE}"; }
+traffic_zone() { printf '%s' "${DISTORTION_UPDATE_TIMEZONE:-UTC}"; }
+traffic_reset_day() {
+  if [[ $DISTORTION_TRAFFIC_RESET_DAY =~ ^([1-9]|1[0-9]|2[0-8])$ ]]; then printf '%s' "$DISTORTION_TRAFFIC_RESET_DAY"; else printf 1; fi
+}
+
+# traffic_parse_size "500", "500 GB", "2tb", "1.5 TB", "none" -> whole GB, or none; 1 when it is no size.
+traffic_parse_size() {
+  local t=${1,,} whole frac unit gb
+  t=${t//[[:space:]]/}
+  case $t in none|no|off|unlimited|0) printf none; return 0 ;; esac
+  [[ $t =~ ^([0-9]{1,8})([.,]([0-9]))?(gb|g|tb|t)?$ ]] || return 1
+  whole=$((10#${BASH_REMATCH[1]})) frac=${BASH_REMATCH[3]:-0} unit=${BASH_REMATCH[4]:-gb}
+  if [[ $unit == t* ]]; then
+    gb=$((whole * 1000 + frac * 100))
+  else
+    [[ $frac == 0 ]] || return 1
+    gb=$whole
+  fi
+  ((gb >= 1 && gb <= 10000000)) || return 1
+  printf '%s' "$gb"
+}
+
+# traffic_size_text GB -> 500 GB, 2 TB, 1.5 TB
+traffic_size_text() {
+  if (($1 >= 1000 && $1 % 100 == 0)); then printf '%s TB' "$(tenths $(($1 / 100)))"; else printf '%s GB' "$1"; fi
+}
+
+# traffic_gb_text bytes -> 12.4 (GB, one decimal)
+traffic_gb_text() { tenths $(($1 / (TRAFFIC_GB / 10))); }
+
+# traffic_provider_defaults provider -> usual monthly GB (0: no usual limit)|out, both or ask|one line about it.
+# Read from each hoster's public pages on 2026-12-27. Plans differ, so the number is only what the question
+# suggests: the owner's own plan decides.
+traffic_provider_defaults() {
+  case $1 in
+    hetzner) printf '%s' "20000|out|Hetzner Cloud includes 20 TB a month in Europe; in Ashburn, Hillsboro and Singapore 0.5 to 8 TB, by plan (Console → the server → Graphs). Outgoing traffic counts." ;;
+    digitalocean) printf '%s' "1000|out|DigitalOcean includes 500 GiB to several TB a month by Droplet size, shared by the team's Droplets (Billing → Bandwidth). Outgoing traffic counts." ;;
+    vultr) printf '%s' "2000|out|Vultr gives every account 2 TB a month, plus what the plan includes, shared by all instances. Outgoing traffic counts." ;;
+    linode) printf '%s' "1000|out|Akamai (Linode) includes 1 TB a month or more by plan, shared by the account (Cloud Manager → the Linode → Network). Outgoing traffic counts." ;;
+    oracle) printf '%s' "10000|out|Oracle Cloud includes 10 TB of outgoing traffic a month." ;;
+    aws) printf '%s' "100|out|AWS includes 100 GB of outgoing traffic a month for the whole account, and bills more by the GB (a Lightsail plan includes 1 TB or more instead)." ;;
+    azure) printf '%s' "100|out|Azure includes 100 GB of outgoing traffic a month, and bills more by the GB." ;;
+    gcp) printf '%s' "200|out|Google Cloud includes 200 GB of outgoing traffic a month on the Standard network tier, and bills more by the GB." ;;
+    ovh) printf '%s' "0|out|OVHcloud does not limit a VPS's traffic, except in Asia-Pacific (1 to 4 TB a month by plan, then 10 Mbit/s)." ;;
+    scaleway) printf '%s' "0|out|Scaleway includes an Instance's traffic in its price, with no monthly limit." ;;
+    *) printf '%s' "0|ask|" ;;
+  esac
+}
+
+# traffic_delta previous current -> the bytes since the last reading. A counter that went down started again (a
+# reboot, an interface made anew): what it shows is what moved since. No earlier reading: nothing is counted.
+traffic_delta() {
+  if [[ ! $1 =~ ^[0-9]+$ || ! $2 =~ ^[0-9]+$ ]]; then printf 0
+  elif (($2 >= $1)); then printf '%s' $(($2 - $1))
+  else printf '%s' "$2"; fi
+}
+
+# traffic_month_start epoch reset_day zone -> the first day (YYYY-MM-DD) of the provider's month that moment is in
+traffic_month_start() {
+  local y m d
+  read -r y m d < <(TZ=$3 date -d "@$1" '+%Y %-m %-d')
+  if ((d < $2)); then
+    if ((m == 1)); then y=$((y - 1)) m=12; else m=$((m - 1)); fi
+  fi
+  printf '%04d-%02d-%02d' "$y" "$m" "$2"
+}
+# traffic_month_next YYYY-MM-DD -> the same day a month later (the reset day is 1 to 28: every month has it)
+traffic_month_next() {
+  local y=$((10#${1:0:4})) m=$((10#${1:5:2})) d=$((10#${1:8:2}))
+  if ((m == 12)); then y=$((y + 1)) m=1; else m=$((m + 1)); fi
+  printf '%04d-%02d-%02d' "$y" "$m" "$d"
+}
+# traffic_day epoch zone -> YYYY-MM-DD there; traffic_day_next YYYY-MM-DD -> the day after
+traffic_day() { TZ=$2 date -d "@$1" +%F; }
+traffic_day_next() { date -u -d "$1 +1 day" +%F; }
+# traffic_midnight YYYY-MM-DD zone -> the epoch that day starts at there (where the clocks skip midnight: at 01:00)
+traffic_midnight() { TZ=$2 date -d "$1 00:00:00" +%s 2>/dev/null || TZ=$2 date -d "$1 01:00:00" +%s; }
+
+# traffic_state month_bytes day_bytes month_limit day_limit (bytes; a limit of 0: none) -> normal, soft or standby
+traffic_state() {
+  if (($3 > 0 && $1 * 100 >= $3 * TRAFFIC_STANDBY_PCT)); then printf standby
+  elif (($4 > 0 && $2 >= $4)); then printf soft
+  else printf normal; fi
+}
+
+# traffic_json state until untilDay monthUsed monthLimit -> the file the gateway and distortion-p2p read. The last two
+# are bytes: what the month has counted and the month's limit (0: none), which the gateway shows to the server's users.
+traffic_json() {
+  if [[ $1 == soft || $1 == standby ]]; then
+    printf '{"v":1,"state":"%s","until":%s,"untilDay":"%s","monthUsed":%s,"monthLimit":%s}\n' "$1" "$2" "$3" "${4:-0}" "${5:-0}"
+  else printf '{"v":1,"state":"normal","until":0}\n'; fi
+}
+
+traffic_file() { printf '%s' "$DS_DIR/state/traffic"; }
+
+# traffic_load: the counted state from its file into TR_*; a file that is missing or damaged starts from nothing.
+# Only its own names are read, and no value is evaluated.
+traffic_load() {
+  TR_RX="" TR_TX="" TR_IFACE="" TR_MONTH="" TR_MONTH_BYTES=0 TR_DAY="" TR_DAY_BYTES=0 TR_STATE=normal TR_UNTIL=0 TR_UNTIL_DAY=""
+  local f line
+  f=$(traffic_file)
+  [[ -f $f ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^(TR_(RX|TX|IFACE|MONTH|MONTH_BYTES|DAY|DAY_BYTES|STATE|UNTIL|UNTIL_DAY))=([A-Za-z0-9_.:@-]*)$ ]] || continue
+    printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[3]}"
+  done <"$f"
+  [[ $TR_MONTH_BYTES =~ ^[0-9]{1,18}$ ]] || TR_MONTH_BYTES=0
+  [[ $TR_DAY_BYTES =~ ^[0-9]{1,18}$ ]] || TR_DAY_BYTES=0
+  [[ $TR_STATE == soft || $TR_STATE == standby ]] || TR_STATE=normal
+}
+
+# traffic_store: TR_* into the file, whole or not at all.
+traffic_store() {
+  local f tmp
+  f=$(traffic_file)
+  tmp=$(mktemp "$f.XXXXXX") || return 1
+  if ! { printf 'TR_RX=%s\nTR_TX=%s\nTR_IFACE=%s\nTR_MONTH=%s\nTR_MONTH_BYTES=%s\nTR_DAY=%s\nTR_DAY_BYTES=%s\nTR_STATE=%s\nTR_UNTIL=%s\nTR_UNTIL_DAY=%s\n' \
+    "$TR_RX" "$TR_TX" "$TR_IFACE" "$TR_MONTH" "$TR_MONTH_BYTES" "$TR_DAY" "$TR_DAY_BYTES" "$TR_STATE" "$TR_UNTIL" "$TR_UNTIL_DAY" >"$tmp" &&
+    chmod 600 "$tmp" && mv -f "$tmp" "$f"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# traffic_publish: what holds now, for the gateway and distortion-p2p. The folder is root's and they have it
+# read-only; the file is replaced in one step, so they never read half of one.
+traffic_publish() {
+  local d="$DS_DIR/$TRAFFIC_DIR_NAME" tmp
+  if ! { mkdir -p "$d" && chmod 755 "$d"; }; then return 1; fi
+  tmp=$(mktemp "$d/.state.XXXXXX") || return 1
+  if ! { traffic_json "$TR_STATE" "$TR_UNTIL" "$TR_UNTIL_DAY" "$TR_MONTH_BYTES" \
+    "$(($(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") * TRAFFIC_GB))" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$d/state.json"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# traffic_advance rx tx now iface: one reading. What moved since the last one is added to the day and the month
+# that `now` is in (a new day or month starts from nothing), and TR_STATE, TR_UNTIL and TR_UNTIL_DAY say what holds.
+# Counters of another interface than last time's count nothing: they are a new start.
+traffic_advance() {
+  local rx=$1 tx=$2 now=$3 iface=$4 zone month day d_rx=0 d_tx=0 add
+  zone=$(traffic_zone)
+  month=$(traffic_month_start "$now" "$(traffic_reset_day)" "$zone")
+  day=$(traffic_day "$now" "$zone")
+  if [[ $TR_IFACE == "$iface" ]]; then
+    d_rx=$(traffic_delta "$TR_RX" "$rx")
+    d_tx=$(traffic_delta "$TR_TX" "$tx")
+  fi
+  if [[ $DISTORTION_TRAFFIC_COUNT == out ]]; then add=$d_tx; else add=$((d_rx + d_tx)); fi
+  if [[ $TR_MONTH != "$month" ]]; then TR_MONTH=$month TR_MONTH_BYTES=0; fi
+  if [[ $TR_DAY != "$day" ]]; then TR_DAY=$day TR_DAY_BYTES=0; fi
+  TR_MONTH_BYTES=$((TR_MONTH_BYTES + add)) TR_DAY_BYTES=$((TR_DAY_BYTES + add))
+  TR_RX=$rx TR_TX=$tx TR_IFACE=$iface
+  TR_STATE=$(traffic_state "$TR_MONTH_BYTES" "$TR_DAY_BYTES" \
+    $(($(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") * TRAFFIC_GB)) $(($(traffic_gb "$DISTORTION_TRAFFIC_DAY_GB") * TRAFFIC_GB)))
+  case $TR_STATE in
+    standby) TR_UNTIL_DAY=$(traffic_month_next "$month") ;;
+    soft) TR_UNTIL_DAY=$(traffic_day_next "$day") ;;
+    *) TR_UNTIL_DAY="" ;;
+  esac
+  if [[ -n $TR_UNTIL_DAY ]]; then TR_UNTIL=$(traffic_midnight "$TR_UNTIL_DAY" "$zone"); else TR_UNTIL=0; fi
+}
+
+# The server is on standby now, as the last reading left it.
+traffic_standby() {
+  traffic_enabled || return 1
+  [[ $(sed -n 's/^TR_STATE=//p' "$(traffic_file)" 2>/dev/null) == standby ]]
+}
+# traffic_holds component -> 0 when standby stops it
+traffic_holds() {
+  local c
+  for c in "${TRAFFIC_HELD[@]}"; do [[ $c != "$1" ]] || return 0; done
+  return 1
+}
+# traffic_held component -> 0 when it is stopped on purpose now: it does not count for the server's health
+traffic_held() { traffic_holds "$1" && traffic_standby; }
+# traffic_hold: what standby stops is stopped. Run again it changes nothing; an update or `distortion apply` that
+# started them is undone by it.
+traffic_hold() {
+  local c
+  for c in "${TRAFFIC_HELD[@]}"; do
+    if [[ $(docker inspect -f '{{.State.Running}}' "distortion-$c" 2>/dev/null || true) == true ]]; then
+      docker stop -t 30 "distortion-$c" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# traffic_enforce: the containers follow TR_STATE; the caller holds the lock. Going on standby, once: the parts
+# that carry traffic stop, and the gateway is restarted so that the sockets clients had open end (it reads the state
+# before its first answer and refuses every client from then on). Back from standby: everything starts again.
+traffic_enforce() {
+  local mark="$DS_DIR/state/traffic-standby"
+  if [[ $TR_STATE == standby ]]; then
+    traffic_hold
+    if [[ ! -f $mark ]]; then
+      docker restart distortion-gateway >/dev/null 2>&1 || true
+      : >"$mark"
+      history_log "traffic: on standby until $TR_UNTIL_DAY (calls, release sharing and the buffer are stopped)"
+    fi
+  elif [[ -f $mark ]]; then
+    rm -f -- "$mark"
+    if stack_up >/dev/null 2>&1; then history_log "traffic: standby is over, the server runs again"
+    else history_log "traffic: standby is over, but the server did not start; see: distortion status"; fi
+  fi
+}
+
+traffic_now() { date +%s; }
+
+# traffic_tick: one reading and what follows from it. Never fails the timer: a counter that cannot be read is
+# noted once and tried again the next minute. TRAFFIC_LOCKED=1: the caller holds the lock.
+traffic_tick() {
+  traffic_enabled || return 0
+  local iface rx tx before noted="$DS_DIR/state/traffic-unread"
+  iface=$(traffic_iface)
+  rx=$(cat "$TRAFFIC_SYS/$iface/statistics/rx_bytes" 2>/dev/null || true)
+  tx=$(cat "$TRAFFIC_SYS/$iface/statistics/tx_bytes" 2>/dev/null || true)
+  if [[ ! $rx =~ ^[0-9]+$ || ! $tx =~ ^[0-9]+$ ]]; then
+    if [[ ! -f $noted ]]; then
+      : >"$noted"
+      history_log "traffic: the counters of interface '$iface' cannot be read, so nothing is counted; set DISTORTION_TRAFFIC_IFACE in $DS_DIR/.env"
+    fi
+    return 0
+  fi
+  rm -f -- "$noted"
+  traffic_load
+  before=$TR_STATE
+  traffic_advance "$rx" "$tx" "$(traffic_now)" "$iface"
+  traffic_store || return 0
+  traffic_publish || return 0
+  if [[ $TR_STATE != "$before" && $TR_STATE != standby && $before != standby ]]; then
+    if [[ $TR_STATE == soft ]]; then history_log "traffic: the day's limit is reached; streams at 720p30 and no release sharing until $TR_UNTIL_DAY"
+    else history_log "traffic: a new day, the day's limit no longer holds"; fi
+  fi
+  # The containers change under the lock. While an update or a backup holds it, this minute only writes the state;
+  # the next one catches up (stack_up itself stops again what standby stops).
+  if [[ ${TRAFFIC_LOCKED:-0} == 1 ]]; then
+    traffic_enforce
+  elif { exec 8>"$DS_DIR/state/lock"; } 2>/dev/null && flock -n 8; then
+    traffic_enforce
+    exec 8>&-
+  fi
+}
+
+# traffic_summary -> the settings in one line
+traffic_summary() {
+  local m d out=""
+  m=$(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") d=$(traffic_gb "$DISTORTION_TRAFFIC_DAY_GB")
+  if ((m > 0)); then out="$(traffic_size_text "$m") a month, standby at $TRAFFIC_STANDBY_PCT %, month starts on day $(traffic_reset_day)"; fi
+  if ((d > 0)); then out+="${out:+; }$(traffic_size_text "$d") a day"; fi
+  if [[ $DISTORTION_TRAFFIC_COUNT == out ]]; then out+="; outgoing traffic of $(traffic_iface) counts"
+  else out+="; traffic of $(traffic_iface) in both directions counts"; fi
+  printf '%s' "$out"
+}
+
+# traffic_status_line -> what was used and what holds, in one line
+traffic_status_line() {
+  traffic_load
+  local m d out
+  m=$(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") d=$(traffic_gb "$DISTORTION_TRAFFIC_DAY_GB")
+  out="Traffic: today $(traffic_gb_text "$TR_DAY_BYTES")"
+  if ((d > 0)); then out+=" of $d"; fi
+  out+=" GB, this month $(traffic_gb_text "$TR_MONTH_BYTES")"
+  if ((m > 0)); then out+=" of $m"; fi
+  out+=" GB"
+  case $TR_STATE in
+    standby) out+="; ON STANDBY until $TR_UNTIL_DAY: the month's limit is reached" ;;
+    soft) out+="; the day's limit is reached: streams at 720p30, no release sharing until $TR_UNTIL_DAY" ;;
+    *) out+="; within the limits" ;;
+  esac
+  printf '%s' "$out"
+}
+
+# traffic_timer: the systemd timer of the tick, there while a limit is set and gone when none is.
+traffic_timer() {
+  if traffic_enabled; then
+    cat >/etc/systemd/system/distortion-traffic.service <<EOF
+[Unit]
+Description=Distortion: count this server's traffic against its limits
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$DS_BIN traffic tick
+TimeoutStartSec=5min
+EOF
+    cat >/etc/systemd/system/distortion-traffic.timer <<EOF
+[Unit]
+Description=Distortion: count this server's traffic every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now distortion-traffic.timer >/dev/null 2>&1 || true
+  else
+    systemctl disable --now distortion-traffic.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/distortion-traffic.service /etc/systemd/system/distortion-traffic.timer
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
+# traffic_save month day count reset (month, day: whole GB or none): into .env, all or the first that fails.
+traffic_save() {
+  local m=$1 d=$2
+  [[ $m != none ]] || m=""
+  [[ $d != none ]] || d=""
+  set_env_key DISTORTION_TRAFFIC_MONTH_GB "$m" &&
+    set_env_key DISTORTION_TRAFFIC_DAY_GB "$d" &&
+    set_env_key DISTORTION_TRAFFIC_COUNT "$3" &&
+    set_env_key DISTORTION_TRAFFIC_RESET_DAY "$4"
+}
+
+# traffic_ask_size "question" default name-of-the-variable-that-gave-it -> REPLY: whole GB or none. Asked again
+# until it is a size; unattended, a wrong size ends the command.
+traffic_ask_size() {
+  local size
+  while :; do
+    ask "$1" "$2"
+    if size=$(traffic_parse_size "$REPLY"); then REPLY=$size; return 0; fi
+    if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then die "$3 is a size such as 500, '500 GB' or '2 TB', or none; not '$REPLY'."; fi
+    warn "'$REPLY' is not a size. Examples: 500 GB, 2 TB, 1.5 TB, none."
+  done
+}
+
+# traffic_choose: the questions. 0 with the limits saved in .env; 1 when the owner wants none (saved as none).
+# Unattended, the answers are TRAFFIC_MONTH_GB, TRAFFIC_DAY_GB, TRAFFIC_COUNT and TRAFFIC_RESET_DAY, and without
+# them there are no limits.
+traffic_choose() {
+  local usual count note month day reset def unattended=0
+  if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then unattended=1; fi
+  [[ -n $PROVIDER ]] || detect_provider
+  IFS='|' read -r usual count note <<<"$(traffic_provider_defaults "$PROVIDER")"
+  say "  Many hosters and home connections limit the traffic of a month. Distortion can count this server's"
+  say "  traffic and hold back before the limit is reached:"
+  say "    - a daily limit: past it calls go on, but streams are limited to 720p at 30 fps and new releases are"
+  say "      not passed on to other servers, until the next day;"
+  say "    - the monthly limit: at $TRAFFIC_STANDBY_PCT % of it the server goes on standby (no calls, no chat) until the"
+  say "      month starts again. People see why, and until when."
+  if [[ -n $note ]]; then say "  $note"; fi
+
+  if [[ -n ${TRAFFIC_MONTH_GB:-} ]]; then def=$TRAFFIC_MONTH_GB
+  elif [[ $(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") != 0 ]]; then def=$(traffic_size_text "$DISTORTION_TRAFFIC_MONTH_GB")
+  elif ((unattended == 0 && usual > 0)); then def=$(traffic_size_text "$usual")
+  else def=none; fi
+  traffic_ask_size "Your provider's monthly traffic limit, such as 500 GB or 2 TB (none: no limit)" "$def" TRAFFIC_MONTH_GB
+  month=$REPLY
+
+  if [[ -n ${TRAFFIC_DAY_GB:-} ]]; then def=$TRAFFIC_DAY_GB
+  elif [[ $(traffic_gb "$DISTORTION_TRAFFIC_DAY_GB") != 0 ]]; then def=$(traffic_size_text "$DISTORTION_TRAFFIC_DAY_GB")
+  elif [[ $month != none ]]; then def=$(traffic_size_text $((month >= 10 ? month / 10 : 1)))
+  else def=none; fi
+  while :; do
+    traffic_ask_size "Daily limit, which keeps some of the month for its last days (none: no daily limit)" "$def" TRAFFIC_DAY_GB
+    day=$REPLY
+    if [[ $month == none || $day == none ]] || ((day <= month)); then break; fi
+    if ((unattended == 1)); then die "TRAFFIC_DAY_GB ($day GB) is more than TRAFFIC_MONTH_GB ($month GB)."; fi
+    warn "A day cannot have more than the month ($(traffic_size_text "$month"))."
+  done
+
+  if [[ $month == none && $day == none ]]; then
+    traffic_save none none "" "" || die "Could not write $DS_DIR/.env."
+    say "  No limits. 'sudo distortion traffic set' sets them later."
+    return 1
+  fi
+
+  if [[ -n ${TRAFFIC_COUNT:-} ]]; then
+    [[ $TRAFFIC_COUNT == out || $TRAFFIC_COUNT == both ]] || die "TRAFFIC_COUNT is out or both, not '$TRAFFIC_COUNT'."
+    count=$TRAFFIC_COUNT
+  elif [[ $count == ask ]]; then
+    if [[ $DISTORTION_TRAFFIC_COUNT == out ]]; then def=2; else def=1; fi
+    choose "What does your provider count?" "$def" \
+      "Both directions (the safe choice when you are not sure; usual for home connections)" \
+      "Outgoing traffic only (usual for cloud servers)"
+    if [[ $REPLY == 2 ]]; then count=out; else count=both; fi
+  fi
+
+  reset=1
+  if [[ $month != none ]]; then
+    ask "Day of the month your provider's month starts on (1-28)" "${TRAFFIC_RESET_DAY:-$(traffic_reset_day)}"
+    [[ $REPLY =~ ^([1-9]|1[0-9]|2[0-8])$ ]] || die "'$REPLY' is not a day from 1 to 28."
+    reset=$REPLY
+  fi
+  traffic_save "$month" "$day" "$count" "$reset" || die "Could not write $DS_DIR/.env."
+  return 0
+}
+
+# traffic_start: after the limits were saved: the timer, and a first reading (which only notes the counters: counting
+# starts from now). The caller holds the lock.
+traffic_start() {
+  traffic_timer
+  TRAFFIC_LOCKED=1 traffic_tick || true
+  ok "Traffic limits: $(traffic_summary)"
+  say "  'sudo distortion traffic status' shows what was used; 'sudo distortion traffic set' changes the limits."
+}
+
+# traffic_offer: the installer's step, after the first start and when the installer is run again: asked once. A
+# server that has limits says so; one whose owner wanted none is not asked again (`distortion traffic set` does).
+traffic_offer() {
+  local title="Traffic limits (optional)" asked="$DS_DIR/state/traffic-asked"
+  if traffic_enabled; then step "$title"; ok "Set before: $(traffic_summary)"; return 0; fi
+  [[ ! -f $asked ]] || return 0
+  step "$title"
+  if traffic_choose; then traffic_start; fi
+  : >"$asked"
+  return 0
+}
+# traffic_offer_safe: the offer in a shell of its own, so that nothing in it ends the install; what it settled is
+# read back from the files.
+traffic_offer_safe() {
+  (traffic_offer) || true
+  load_env
+}
+
+# traffic_off: no limits. The timer goes, the counted state goes, the gateway and distortion-p2p are told that
+# nothing holds, and a server on standby starts again.
+traffic_off() {
+  lock_or_die
+  traffic_save none none "" "" || die "Could not write $DS_DIR/.env."
+  traffic_timer
+  rm -f -- "$(traffic_file)" "$DS_DIR/state/traffic-unread"
+  TR_STATE=normal TR_UNTIL=0 TR_UNTIL_DAY=""
+  traffic_publish || true
+  : >"$DS_DIR/state/traffic-asked"
+  traffic_enforce
+  history_log "traffic: limits turned off"
+  ok "Traffic limits are off."
+}
+
+traffic_set() {
+  lock_or_die
+  step "Traffic limits"
+  : >"$DS_DIR/state/traffic-asked"
+  if traffic_choose; then
+    traffic_start
+    history_log "traffic: limits set ($(traffic_summary))"
+  else
+    traffic_timer
+    TR_STATE=normal TR_UNTIL=0 TR_UNTIL_DAY=""
+    traffic_publish || true
+    traffic_enforce
+  fi
+}
+
+traffic_show() {
+  step "Traffic limits"
+  if ! traffic_enabled; then say "  Off. 'sudo distortion traffic set' asks for the limits."; return 0; fi
+  say "  $(traffic_summary)"
+  local line
+  line=$(traffic_status_line)
+  if [[ $line == *"within the limits" ]]; then ok "$line"; else warn "$line"; fi
+  if [[ $(systemctl is-active distortion-traffic.timer 2>/dev/null || true) != active ]]; then
+    warn "The timer distortion-traffic is not running, so nothing is counted; 'sudo distortion apply' sets it up again."
+  fi
+}
+
+cmd_traffic() { # status|set|off|tick
+  require_installed
+  case ${1:-status} in
+    status) traffic_show ;;
+    set) traffic_set ;;
+    off) traffic_off ;;
+    tick) traffic_tick ;;
+    *) die "Usage: distortion traffic status | set | off" ;;
+  esac
+}
+
 install_self() {
   local src=${BASH_SOURCE[0]:-} tmp
   if [[ -n $src && -f $src ]]; then
@@ -2416,6 +2947,9 @@ EOF
     systemctl enable --now distortion-ipwatch.timer >/dev/null 2>&1
     ok "Public address checked every 10 minutes (systemd timer distortion-ipwatch)"
   fi
+  # The traffic count: there while a limit is set, gone when none is.
+  traffic_timer
+  if traffic_enabled; then ok "Traffic counted every minute (systemd timer distortion-traffic)"; fi
 }
 
 # ================================================================ commands: ipwatch, export-keys
@@ -2448,7 +2982,7 @@ cmd_ipwatch() {
   [[ $running != "$NODE_PUBLIC_IP" ]] || return 0
   # LiveKit announces its address to every caller: restart it on the new one, but never during a call.
   if livekit_busy; then history_log "LiveKit moves to $NODE_PUBLIC_IP after the current call"; return 0; fi
-  docker restart distortion-livekit >/dev/null
+  if ! traffic_standby; then docker restart distortion-livekit >/dev/null; fi
   mark_livekit_ip
   history_log "LiveKit restarted on $NODE_PUBLIC_IP"
 }
@@ -2767,7 +3301,7 @@ cmd_apply() {
   prepare_dirs
   open_swarm_port || true
   stack_up --remove-orphans
-  docker restart distortion-livekit >/dev/null 2>&1 || true
+  if ! traffic_standby; then docker restart distortion-livekit >/dev/null 2>&1 || true; fi
   mark_livekit_ip
   install_timer
   if wait_healthy 300; then ok "All services healthy"; else warn "Not ready: $(unhealthy_list)"; fi
@@ -2943,6 +3477,11 @@ cmd_status() {
   elif [[ $DISTORTION_BUFFER == on ]]; then
     warn "Buffered streaming: off, the DISTORTION_BUFFER_ values in $DS_DIR/.env are not valid; 'sudo distortion buffer on' chooses again"
   fi
+  if traffic_enabled; then
+    local traffic
+    traffic=$(traffic_status_line)
+    if [[ $traffic == *"within the limits" ]]; then ok "$traffic"; else warn "$traffic"; fi
+  fi
   local mirror
   if mirror=$(mirror_fetch); then ok "Client mirror: $mirror    (page: https://$GATEWAY_DOMAIN/download)"
   else warn "Client mirror: not answering (an older p2p image, or p2p is down)"; fi
@@ -2964,9 +3503,10 @@ cmd_uninstall() {
   load_env || true
   step "Uninstall Distortion"
   confirm "Stop and remove the Distortion containers, the nightly timer and the distortion command?" n || exit 0
-  systemctl disable --now distortion-nightly.timer distortion-ipwatch.timer >/dev/null 2>&1 || true
+  systemctl disable --now distortion-nightly.timer distortion-ipwatch.timer distortion-traffic.timer >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/distortion-nightly.service /etc/systemd/system/distortion-nightly.timer \
-    /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer
+    /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer \
+    /etc/systemd/system/distortion-traffic.service /etc/systemd/system/distortion-traffic.timer
   systemctl daemon-reload >/dev/null 2>&1 || true
   if [[ -f $DS_DIR/compose.yml && -f $DS_DIR/state/images.env ]]; then
     DS_ALL_PROFILES=1 dc down --remove-orphans >/dev/null 2>&1 || true
@@ -3123,6 +3663,7 @@ install_again() {
   if wait_healthy 300; then ok "All services healthy"
   else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
   buffer_offer_safe
+  traffic_offer_safe
   cmd_status
   say ""
   say "  New images: distortion update    Commands: distortion help"
@@ -3177,6 +3718,7 @@ cmd_install() {
   # Only now: with everything up the memory that is left is measured, and with the command and the nightly run in
   # place an offer that is broken off (Ctrl-C during the disk's write test) leaves a server that is whole.
   buffer_offer_safe
+  traffic_offer_safe
   public_checks
   reach_checks
   show_claim
@@ -3220,7 +3762,8 @@ Distortion self-host ($SCRIPT_VERSION)
 
 Install:   curl -fsSL $SCRIPT_URL | sudo bash
            On a server that is installed, the same command brings it up to this script: it replaces the distortion
-           command, writes the new configuration and offers buffered streaming where it is off.
+           command, writes the new configuration, and offers buffered streaming where it is off and traffic
+           limits where it has not asked before.
 
 After installing (as root):
   distortion status              what runs, image versions, recent events
@@ -3236,7 +3779,10 @@ After installing (as root):
                                  buffered streaming: check this server and turn it on (or change how much disk
                                  it may use), turn it off, or show it; on and off restart the gateway, so they
                                  refuse during a call (off goes on with --now)
-  distortion apply               rewrite the configuration from $DS_DIR/.env and restart what changed
+  distortion traffic status|set|off
+                                 traffic limits: what was used of the day's and the month's limit; set asks for
+                                 them (your provider's monthly limit, and a daily one); off removes them
+  distortion apply              rewrite the configuration from $DS_DIR/.env and restart what changed
   distortion self-update         get the newest version of this script
   distortion optimize [options]  preview/apply VPS tuning (see optimize --help)
   distortion uninstall           remove (keeps your data unless you confirm)
@@ -3254,9 +3800,9 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --now) NOW=1 ;;
       -h|--help|help) usage; return ;;
-      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune|buffer)
+      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune|buffer|traffic)
         if [[ ${#rest[@]} == 0 && $cmd == install && $arg != install ]]; then cmd=$arg; else rest+=("$arg"); fi ;;
-      *) if [[ $cmd == autoupdate || $cmd == buffer ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
+      *) if [[ $cmd == autoupdate || $cmd == buffer || $cmd == traffic ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
     esac
   done
   trap 'on_error $LINENO' ERR
@@ -3270,6 +3816,11 @@ main() {
       # Only "on" asks; "off" and "status" run anywhere.
       if [[ ${rest[0]:-} == on && $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
         die "No terminal to ask questions in. Run it from a terminal, or add --yes (see README)."
+      fi ;;
+    traffic)
+      # Only "set" asks; "status", "off" and the timer's "tick" run anywhere.
+      if [[ ${rest[0]:-} == set && $HAVE_TTY == 0 && $ASSUME_YES == 0 ]]; then
+        die "No terminal to ask questions in. Run it from a terminal, or add --yes with TRAFFIC_MONTH_GB (see README)."
       fi ;;
   esac
   if [[ $cmd == install ]]; then say "${B}Distortion self-host${R} ${DIM}($SCRIPT_VERSION, images :$DS_TAG → $DS_DIR)${R}"; fi
@@ -3289,6 +3840,7 @@ main() {
     export-keys) cmd_export_keys ;;
     tune) cmd_tune ;;
     buffer) cmd_buffer "${rest[@]}" ;;
+    traffic) cmd_traffic "${rest[@]}" ;;
   esac
 }
 
