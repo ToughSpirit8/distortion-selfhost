@@ -26,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-27.1"
+SCRIPT_VERSION="2026-12-27.2"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -2482,9 +2482,11 @@ traffic_state() {
   else printf normal; fi
 }
 
-# traffic_json state until untilDay -> the file the gateway and distortion-p2p read
+# traffic_json state until untilDay monthUsed monthLimit -> the file the gateway and distortion-p2p read. The last two
+# are bytes: what the month has counted and the month's limit (0: none), which the gateway shows to the server's users.
 traffic_json() {
-  if [[ $1 == soft || $1 == standby ]]; then printf '{"v":1,"state":"%s","until":%s,"untilDay":"%s"}\n' "$1" "$2" "$3"
+  if [[ $1 == soft || $1 == standby ]]; then
+    printf '{"v":1,"state":"%s","until":%s,"untilDay":"%s","monthUsed":%s,"monthLimit":%s}\n' "$1" "$2" "$3" "${4:-0}" "${5:-0}"
   else printf '{"v":1,"state":"normal","until":0}\n'; fi
 }
 
@@ -2525,7 +2527,8 @@ traffic_publish() {
   local d="$DS_DIR/$TRAFFIC_DIR_NAME" tmp
   if ! { mkdir -p "$d" && chmod 755 "$d"; }; then return 1; fi
   tmp=$(mktemp "$d/.state.XXXXXX") || return 1
-  if ! { traffic_json "$TR_STATE" "$TR_UNTIL" "$TR_UNTIL_DAY" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$d/state.json"; }; then
+  if ! { traffic_json "$TR_STATE" "$TR_UNTIL" "$TR_UNTIL_DAY" "$TR_MONTH_BYTES" \
+    "$(($(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") * TRAFFIC_GB))" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$d/state.json"; }; then
     rm -f -- "$tmp"
     return 1
   fi

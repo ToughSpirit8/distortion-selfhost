@@ -244,7 +244,7 @@ Many hosting providers, and many home connections, limit the traffic of a month.
 
 | Limit | When it is reached | Until |
 |---|---|---|
-| **Daily** (by default a tenth of the monthly one) | Calls go on as usual. Screen shares are limited to 720p at 30 fps, and the server stops passing new app versions on to other servers. People see a notice on the server's page | The next day |
+| **Daily** (by default a tenth of the monthly one) | Calls go on as usual. Screen shares are limited to 720p at 30 fps, and the server stops passing new app versions on to other servers. People see a notice on the server's page with the time it ends, how much of the month is used and the monthly limit | The next day |
 | **Monthly** (your provider's limit) | At 98 % of it the server goes on **standby**: no calls, no chat, nothing is sent. The app tells people that the server is on standby and until when. Accounts and messages are kept | Your provider's month starts again |
 
 The daily limit is there so that a few busy days don't use up the whole month.

@@ -79,8 +79,8 @@ echo 'PASS: the month starts on the provider'"'"'s day, days and months are the 
   fail "the day's limit holds from the limit on"
 [[ $(traffic_state $((990 * G)) $((500 * G)) $((1000 * G)) $((100 * G))) == standby ]] || fail "standby goes before the day's limit"
 [[ $(traffic_state $((9800000 * G)) 0 $((10000000 * G)) 0) == standby ]] || fail "the largest limit overflows"
-[[ $(traffic_json soft 1798761600 2027-01-01) == '{"v":1,"state":"soft","until":1798761600,"untilDay":"2027-01-01"}' &&
-  $(traffic_json standby 1798761600 2027-01-01) == '{"v":1,"state":"standby","until":1798761600,"untilDay":"2027-01-01"}' &&
+[[ $(traffic_json soft 1798761600 2027-01-01 $((310 * G)) $((2000 * G))) == '{"v":1,"state":"soft","until":1798761600,"untilDay":"2027-01-01","monthUsed":310000000000,"monthLimit":2000000000000}' &&
+  $(traffic_json standby 1798761600 2027-01-01) == '{"v":1,"state":"standby","until":1798761600,"untilDay":"2027-01-01","monthUsed":0,"monthLimit":0}' &&
   $(traffic_json normal 0 '') == '{"v":1,"state":"normal","until":0}' ]] || fail "the state file's text"
 echo 'PASS: standby at 98 % of the month, the day'"'"'s limit at the limit, standby first; the file says the state and its end'
 
@@ -175,7 +175,7 @@ reading 0 $((5 * G)); traffic_tick
 
 # The day's limit: the file says soft; no container is touched.
 NOW=$((NOW + 60)); reading 0 $((5 * G + 12 * G / 10)); traffic_tick
-[[ $(state_json) == "{\"v\":1,\"state\":\"soft\",\"until\":$(at '2026-12-10 21:00:00'),\"untilDay\":\"2026-12-11\"}" && -z $(asked) ]] ||
+[[ $(state_json) == "{\"v\":1,\"state\":\"soft\",\"until\":$(at '2026-12-10 21:00:00'),\"untilDay\":\"2026-12-11\",\"monthUsed\":1200000000,\"monthLimit\":10000000000}" && -z $(asked) ]] ||
   fail "the day's limit: $(state_json) $(asked)"
 [[ $(events) == *"the day's limit is reached"*"until 2026-12-11"* ]] || fail "the history of the day's limit: $(events)"
 [[ $(traffic_status_line) == "Traffic: today 1.2 of 1 GB, this month 1.2 of 10 GB; the day's limit is reached: streams at 720p30, no release sharing until 2026-12-11" ]] ||
@@ -185,7 +185,7 @@ traffic_held livekit && fail "LiveKit counts as stopped on purpose while only th
 # The month's limit (98 %): what carries traffic stops, the gateway restarts once, the file says standby.
 NOW=$(at '2026-12-12 10:00:00'); reading 0 $((5 * G + 99 * G / 10)); traffic_tick
 [[ $(asked) == 'stop livekit,stop p2p,stop buffer,restart gateway,' ]] || fail "going on standby asked: $(asked)"
-[[ $(state_json) == "{\"v\":1,\"state\":\"standby\",\"until\":$(at '2026-12-31 21:00:00'),\"untilDay\":\"2027-01-01\"}" ]] || fail "standby: $(state_json)"
+[[ $(state_json) == "{\"v\":1,\"state\":\"standby\",\"until\":$(at '2026-12-31 21:00:00'),\"untilDay\":\"2027-01-01\",\"monthUsed\":9900000000,\"monthLimit\":10000000000}" ]] || fail "standby: $(state_json)"
 [[ -f $DS_DIR/state/traffic-standby && $(events) == *"on standby until 2027-01-01"* ]] || fail "standby left no mark or no history"
 [[ $(traffic_status_line) == *"; ON STANDBY until 2027-01-01: the month's limit is reached" ]] || fail "the status line on standby: $(traffic_status_line)"
 traffic_standby || fail "traffic_standby on standby"
