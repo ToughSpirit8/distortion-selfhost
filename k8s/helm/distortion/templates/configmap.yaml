@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "distortion.name" . }}-setup
+  labels: {{- include "distortion.labels" . | nindent 4 }}
+data:
+  # Not in the pod template's checksum: adding servers must not restart the running ones.
+  servers: {{ .Values.replicas | quote }}
+  setup.sh: |
+{{ .Files.Get "files/setup.sh" | replace "\r" "" | indent 4 }}

@@ -1,0 +1,22 @@
+# What may be reached in a server's pod. The chat relay and the key holder also listen on the pod's address and trust
+# whoever reaches them, so nothing else gets in. Needs a cluster network that enforces NetworkPolicies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "distortion.name" . }}
+  labels: {{- include "distortion.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "distortion.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {port: 8080, protocol: TCP}
+        - {port: 7880, protocol: TCP}
+        {{- if .Values.turnTls }}
+        - {port: 5349, protocol: TCP}
+        {{- end }}
+        {{- $first := int .Values.media.portBase }}
+        {{- $last := add $first (mul 3 .Values.replicas) -1 }}
+        - {port: {{ $first }}, endPort: {{ $last }}, protocol: UDP}
+        - {port: {{ $first }}, endPort: {{ $last }}, protocol: TCP}

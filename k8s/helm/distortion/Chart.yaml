@@ -1,0 +1,11 @@
+apiVersion: v2
+name: distortion
+description: Distortion servers (voice, video and end-to-end encrypted chat). Each pod is one complete, separate server.
+type: application
+version: 0.1.0
+# The gateway build of images.gateway in values.yaml.
+appVersion: "56e8db93"
+kubeVersion: ">=1.28.0-0"
+home: https://github.com/ToughSpirit8/distortion-selfhost
+sources:
+  - https://github.com/ToughSpirit8/distortion-selfhost

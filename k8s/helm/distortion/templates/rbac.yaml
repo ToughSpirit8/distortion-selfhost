@@ -1,0 +1,33 @@
+{{- $name := include "distortion.name" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{- include "distortion.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+{{- if and (eq .Values.media.type "LoadBalancer") (not .Values.media.address) }}
+---
+# Setup reads its load balancer's address from the Service's status.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  labels: {{- include "distortion.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
+    resourceNames:
+      {{- range $n := until (int .Values.replicas) }}
+      - {{ $name }}-media-{{ $n }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  labels: {{- include "distortion.labels" . | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ .Release.Namespace }}}
+{{- end }}

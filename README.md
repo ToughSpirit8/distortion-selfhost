@@ -337,6 +337,19 @@ The relay route has to be a raw TCP (layer-4) route, not an HTTP route. In nginx
 
 With buffered streaming on, your proxy must also accept request bodies of 16 MiB on the gateway name, because the pieces of a stream are uploaded through it. In nginx that is `client_max_body_size 16m;`. Caddy and Traefik have no limit unless you set one. With a smaller limit, buffered streams start and then show gaps. `distortion buffer status` reminds you of this.
 
+## Kubernetes
+
+The Helm chart in [k8s/helm/distortion](k8s/helm/distortion/README.md) runs one or many servers in a cluster. Each is one
+pod with everything in it, and has its own address, owner, accounts and disk:
+
+```sh
+helm install distortion oci://ghcr.io/toughspirit8/charts/distortion \
+  --set domain=example.com --set replicas=10 --set tls.secretName=wildcard-example-com
+```
+
+It needs amd64 nodes, a wildcard DNS record and a wildcard certificate. The guide covers voice ports, load balancers,
+updates and going back.
+
 ## Unattended install
 
 Give the answers as environment variables and add `--yes`:

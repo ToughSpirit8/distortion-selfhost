@@ -1,0 +1,283 @@
+{{- include "distortion.check" . }}
+{{- $name := include "distortion.name" . }}
+{{- $v := .Values }}
+{{- $host := printf "s$(ORDINAL).%s" $v.domain }}
+{{- $sc := include "distortion.securityContext" . }}
+{{- $bufferSize := printf "%dMi" (div (mul $v.bufferGi 1024 11) 10) }}
+{{- $findAddress := and (eq $v.media.type "LoadBalancer") (not $v.media.address) }}
+# One pod is one complete server. Its containers talk over 127.0.0.1.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "distortion.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: {{ $v.replicas }}
+  # Servers do not depend on each other: they start together. An update still goes one by one and stops at a server
+  # that does not come up.
+  podManagementPolicy: Parallel
+  updateStrategy: {type: RollingUpdate}
+  minReadySeconds: 15
+  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
+  selector:
+    matchLabels: {{- include "distortion.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "distortion.selector" . | nindent 8 }}
+      annotations:
+        kubectl.kubernetes.io/default-container: gateway
+        checksum/setup: {{ .Files.Get "files/setup.sh" | replace "\r" "" | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      # LiveKit would read a Service's LIVEKIT_PORT variable as its own port setting.
+      enableServiceLinks: false
+      # The gateway finishes requests for up to 30 s and then writes its state.
+      terminationGracePeriodSeconds: 60
+      nodeSelector:
+        kubernetes.io/os: linux
+        # The gifs and buffer images are built for amd64 only.
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsUser: 1654
+        runAsGroup: 1654
+        runAsNonRoot: true
+        fsGroup: 1654
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: setup
+          image: {{ $v.images.gateway }}
+          command: [/bin/sh, /setup/setup.sh]
+          env:
+            - &ordinal
+              name: ORDINAL
+              valueFrom: {fieldRef: {fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"}}
+            - {name: DOMAIN, value: {{ $v.domain | quote }}}
+            - {name: PORT_BASE, value: {{ $v.media.portBase | quote }}}
+            - {name: MEDIA_TYPE, value: {{ $v.media.type }}}
+            - {name: MEDIA_ADDRESS, value: {{ $v.media.address | quote }}}
+            - {name: MEDIA_SERVICE, value: "{{ $name }}-media-$(ORDINAL)"}
+            - {name: TURN_TLS, value: {{ $v.turnTls | quote }}}
+            # The images whose containers write what setup copies before an update.
+            - {name: IMAGES, value: "{{ $v.images.gateway }} {{ $v.images.chatRelay }}"}
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: run, mountPath: /run/distortion}
+            - {name: setup, mountPath: /setup, readOnly: true}
+            - {name: restore, mountPath: /restore, readOnly: true}
+            {{- if $findAddress }}
+            - {name: token, mountPath: /var/run/secrets/setup, readOnly: true}
+            {{- end }}
+      containers:
+        - name: gateway
+          image: {{ $v.images.gateway }}
+          command: [/bin/sh, -c, ". /run/distortion/gateway.env; exec /app/ds-gateway"]
+          env:
+            - *ordinal
+            {{- range $key, $value := mergeOverwrite (include "distortion.gatewayEnv" . | fromYaml) $v.extraEnv }}
+            {{- /* A values file gives every number as a float; 10737418240 must not become 1.07e+10. */}}
+            {{- if kindIs "float64" $value }}{{ if eq $value (floor $value) }}{{ $value = int64 $value }}{{ end }}{{ end }}
+            - {name: {{ $key }}, value: {{ $value | quote }}}
+            {{- end }}
+          ports:
+            - {name: http, containerPort: 8080}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "gateway" "default" (dict "requests" (dict "cpu" "25m" "memory" "64Mi") "limits" (dict "memory" "1Gi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: data, subPath: gateway, mountPath: /app/data}
+            - {name: data, subPath: secrets, mountPath: /app/secrets}
+            - {name: claims, mountPath: /app/claims}
+            - {name: run, mountPath: /run/distortion, readOnly: true}
+            - {name: tmp, subPath: gateway, mountPath: /tmp}
+
+        # An always-present member that keeps the public text channels' keys. Registers itself once there is an owner.
+        - name: keyholder
+          image: {{ $v.images.gateway }}
+          args: [keyholder]
+          env:
+            - *ordinal
+            - {name: PORT, value: "4010"}
+            - {name: KEYHOLDER_GATEWAY_URL, value: "http://127.0.0.1:8080"}
+            - {name: KEYHOLDER_REALM_ORIGIN, value: "https://{{ $host }}"}
+            - {name: KEYHOLDER_CLAIM_FILE, value: /claims/keyholder-claim}
+            - {name: KEYHOLDER_DATA_DIR, value: /app/data}
+          livenessProbe:
+            httpGet: {path: /live, port: 4010}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "keyholder" "default" (dict "requests" (dict "cpu" "5m" "memory" "16Mi") "limits" (dict "memory" "192Mi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: data, subPath: keyholder, mountPath: /app/data}
+            - {name: claims, mountPath: /claims, readOnly: true}
+            - {name: tmp, subPath: keyholder, mountPath: /tmp}
+
+        - name: chat-relay
+          image: {{ $v.images.chatRelay }}
+          env:
+            - {name: PORT, value: "4000"}
+            - {name: EVOLU_RELAY_MAX_OWNER_BYTES, value: 128MiB}
+            - {name: EVOLU_RELAY_LOG_LEVEL, value: warn}
+            - {name: NODE_OPTIONS, value: --max-old-space-size=128}
+          readinessProbe:
+            httpGet: {path: /health, port: 4000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health, port: 4000}
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "chat-relay" "default" (dict "requests" (dict "cpu" "10m" "memory" "48Mi") "limits" (dict "memory" "256Mi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: data, subPath: relay, mountPath: /app/data}
+            - {name: tmp, subPath: relay, mountPath: /tmp}
+
+        - name: p2p
+          image: {{ $v.images.p2p }}
+          env:
+            - *ordinal
+            {{- if include "distortion.listable" . }}
+            - {name: P2p__OwnOrigins__0, value: "https://{{ $host }}"}
+            {{- end }}
+            - {name: P2p__DataDir, value: /data}
+            - {name: P2p__Listen, value: "127.0.0.1:8090"}
+            - {name: P2p__InternalListen, value: "127.0.0.1:8091"}
+            - {name: P2p__Dht__Mode, value: announce}
+            - {name: P2p__GatewayCardUrl, value: "http://127.0.0.1:8083/internal/discovery/card"}
+            - {name: P2p__Updates__MaxBytes, value: "1073741824"}
+            # The release swarm goes through the gateway's /relay: no port of its own is told to other servers.
+            - {name: P2p__Swarm__Listen, value: "off"}
+            - {name: P2p__Swarm__RelayListen, value: "127.0.0.1:3340"}
+            - {name: P2p__Swarm__RelayUrl, value: "https://{{ $host }}"}
+          livenessProbe:
+            exec: {command: [/usr/local/bin/distortion-p2p, healthcheck]}
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "p2p" "default" (dict "requests" (dict "cpu" "10m" "memory" "24Mi") "limits" (dict "memory" "256Mi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: data, subPath: p2p, mountPath: /data}
+            - {name: tmp, subPath: p2p, mountPath: /tmp}
+
+        - name: gifs
+          image: {{ $v.images.gifs }}
+          env:
+            - {name: Gifs__GifsDir, value: /data}
+            - {name: Gifs__Listen, value: "127.0.0.1:8098"}
+            - {name: Gifs__KeyFile, value: /keys/provider-keys.key}
+          livenessProbe:
+            exec: {command: [/usr/local/bin/distortion-gifs, healthcheck]}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "gifs" "default" (dict "requests" (dict "cpu" "5m" "memory" "16Mi") "limits" (dict "memory" "256Mi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: data, subPath: gifs, mountPath: /data}
+            - {name: data, subPath: gifs-keys, mountPath: /keys}
+            - {name: tmp, subPath: gifs, mountPath: /tmp}
+
+        - name: livekit
+          image: {{ $v.images.livekit }}
+          args: [--config, /run/distortion/livekit.yaml]
+          ports:
+            - {name: livekit, containerPort: 7880}
+          readinessProbe:
+            tcpSocket: {port: livekit}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: livekit}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "livekit" "default" (dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "memory" "1Gi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: run, mountPath: /run/distortion, readOnly: true}
+        {{- if $v.bufferGi }}
+
+        # It asks for its disk, so a node never gets more buffers than it has room for.
+        - name: buffer
+          image: {{ $v.images.buffer }}
+          env:
+            - {name: Buffer__Listen, value: "127.0.0.1:8097"}
+            - {name: Buffer__Dir, value: /data}
+            - {name: Buffer__Bytes, value: {{ mul $v.bufferGi 1073741824 | quote }}}
+            # The folder is on the node's disk: some of it always stays free.
+            - {name: Buffer__MinFreeBytes, value: "10737418240"}
+          livenessProbe:
+            exec: {command: [/usr/local/bin/distortion-buffer, healthcheck]}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "buffer" "default" (dict "requests" (dict "cpu" "10m" "memory" "256Mi" "ephemeral-storage" $bufferSize) "limits" (dict "memory" "1Gi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: buffer, mountPath: /data}
+        {{- end }}
+      volumes:
+        - name: setup
+          configMap: {name: {{ $name }}-setup}
+        - name: restore
+          configMap: {name: {{ $name }}-restore, optional: true}
+        - name: run
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: claims
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+        {{- if $v.bufferGi }}
+        # Gone with the pod, as the service wants it: it empties the folder at every start.
+        - name: buffer
+          emptyDir: {sizeLimit: {{ $bufferSize }}}
+        {{- end }}
+        {{- if $findAddress }}
+        - name: token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+              - downwardAPI: {items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]}
+        {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $v.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources: {requests: {storage: {{ $v.storage.size }}}}

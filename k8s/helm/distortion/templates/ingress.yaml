@@ -1,0 +1,59 @@
+{{- $name := include "distortion.name" . }}
+{{- range $n := until (int .Values.replicas) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $name }}-web-{{ $n }}
+  labels: {{- include "distortion.labels" $ | nindent 4 }}
+  annotations:
+    {{- with $.Values.tls.issuer }}
+    cert-manager.io/cluster-issuer: {{ . }}
+    {{- end }}
+    # Read by ingress-nginx only: its defaults (1 MB, 60 s) break uploads and long connections.
+    nginx.ingress.kubernetes.io/proxy-body-size: 300m
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+spec:
+  {{- with $.Values.ingressClassName }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  tls:
+    - secretName: {{ $.Values.tls.secretName | default (printf "%s-%d-tls" $name $n) }}
+      hosts:
+        - s{{ $n }}.{{ $.Values.domain }}
+        {{- if $.Values.turnTls }}
+        - s{{ $n }}-turn.{{ $.Values.domain }}
+        {{- end }}
+  rules:
+    - host: s{{ $n }}.{{ $.Values.domain }}
+      http:
+        paths:
+          # LiveKit: joining a call, and streams sent with WHIP. Its server API (/twirp) stays inside the pod.
+          {{- range list "/rtc" "/whip" }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend: {service: {name: {{ $name }}-web-{{ $n }}, port: {name: livekit}}}
+          {{- end }}
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: {{ $name }}-web-{{ $n }}, port: {name: http}}}
+{{- if $.Values.turnTls }}
+---
+# The relay over TLS: Traefik ends TLS on 443 for this name and hands the plain stream to LiveKit.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata:
+  name: {{ $name }}-web-{{ $n }}-turn
+  labels: {{- include "distortion.labels" $ | nindent 4 }}
+spec:
+  entryPoints: [websecure]
+  routes:
+    - match: HostSNI(`s{{ $n }}-turn.{{ $.Values.domain }}`)
+      services:
+        - {name: {{ $name }}-web-{{ $n }}, port: 5349}
+  tls:
+    secretName: {{ $.Values.tls.secretName | default (printf "%s-%d-tls" $name $n) }}
+{{- end }}
+{{- end }}

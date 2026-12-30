@@ -1,0 +1,68 @@
+{{- $name := include "distortion.name" . }}
+{{- $labels := include "distortion.labels" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- $labels | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {{- include "distortion.selector" . | nindent 4 }}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+{{- range $n := until (int .Values.replicas) }}
+{{- $port := add $.Values.media.portBase (mul 3 $n) | int }}
+---
+# Server {{ $n }}: the gateway and LiveKit's signalling, for the ingress. One pod stands behind it, so it is
+# reachable whenever its gateway answers, also while an optional container (GIFs, buffer) is down.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-web-{{ $n }}
+  labels: {{- $labels | nindent 4 }}
+spec:
+  type: ClusterIP
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "distortion.selector" $ | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ $name }}-{{ $n }}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+    - {name: livekit, port: 7880, targetPort: livekit}
+    {{- if $.Values.turnTls }}
+    - {name: turn-tls, port: 5349, targetPort: 5349}
+    {{- end }}
+---
+# Server {{ $n }}: voice and video. LiveKit tells clients the ports it listens on, so the outer ports are the same.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-media-{{ $n }}
+  labels: {{- $labels | nindent 4 }}
+  {{- with $.Values.media.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $.Values.media.type }}
+  # Local: straight to the server's own node, whose address LiveKit gives out. With one given address, or a load
+  # balancer, traffic may come in at any node.
+  externalTrafficPolicy: {{ and (eq $.Values.media.type "NodePort") (not $.Values.media.address) | ternary "Local" "Cluster" }}
+  publishNotReadyAddresses: true
+  {{- if and $.Values.media.address (eq $.Values.media.type "LoadBalancer") }}
+  loadBalancerIP: {{ $.Values.media.address }}
+  {{- end }}
+  selector:
+    {{- include "distortion.selector" $ | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ $name }}-{{ $n }}
+  ports:
+    {{- range $i, $p := list (dict "name" "rtc-udp" "protocol" "UDP") (dict "name" "rtc-tcp" "protocol" "TCP") (dict "name" "turn-udp" "protocol" "UDP") }}
+    - name: {{ $p.name }}
+      protocol: {{ $p.protocol }}
+      port: {{ add $port $i }}
+      targetPort: {{ add $port $i }}
+      {{- if eq $.Values.media.type "NodePort" }}
+      nodePort: {{ add $port $i }}
+      {{- end }}
+    {{- end }}
+{{- end }}

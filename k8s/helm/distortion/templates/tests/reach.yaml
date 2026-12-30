@@ -1,0 +1,35 @@
+# helm test: every server's gateway and LiveKit answer at the public address. It cannot check voice: that needs a call.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "distortion.name" . }}-test
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsUser: 1654
+    runAsNonRoot: true
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: test
+      image: {{ .Values.images.gateway }}
+      securityContext: {{- include "distortion.securityContext" . | nindent 8 }}
+      command:
+        - /bin/sh
+        - -c
+        - |
+          bad=0; n=0
+          while [ $n -lt {{ .Values.replicas }} ]; do
+            host=s$n.{{ .Values.domain }}
+            gateway=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$host/readyz")
+            livekit=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$host/rtc/validate")
+            # Without a token LiveKit answers 401: that is LiveKit answering.
+            if [ "$gateway" = 200 ] && [ "$livekit" = 401 ]; then echo "ok   $host"; else echo "FAIL $host: gateway $gateway, livekit $livekit"; bad=1; fi
+            n=$((n + 1))
+          done
+          exit $bad

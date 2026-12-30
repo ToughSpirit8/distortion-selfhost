@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "global": {"type": "object"},
+    "domain": {"type": "string", "pattern": "^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$"},
+    "replicas": {"type": "integer", "minimum": 1, "maximum": 900},
+    "tls": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"secretName": {"type": "string"}, "issuer": {"type": "string"}}
+    },
+    "ingressClassName": {"type": "string"},
+    "storage": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"size": {"type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"}, "className": {"type": "string"}}
+    },
+    "media": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["NodePort", "LoadBalancer"]},
+        "address": {"type": "string", "pattern": "^$|^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+        "portBase": {"type": "integer", "minimum": 10000, "maximum": 65000},
+        "annotations": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "turnTls": {"type": "boolean"},
+    "bufferGi": {"type": "integer", "minimum": 0},
+    "trustedProxies": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+    "extraEnv": {"type": "object", "additionalProperties": {"type": ["string", "number", "boolean"]}},
+    "resources": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "gateway": {"type": "object"}, "keyholder": {"type": "object"}, "chat-relay": {"type": "object"},
+        "p2p": {"type": "object"}, "gifs": {"type": "object"}, "livekit": {"type": "object"}, "buffer": {"type": "object"}
+      }
+    },
+    "images": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "gateway": {"type": "string", "minLength": 1}, "p2p": {"type": "string", "minLength": 1},
+        "gifs": {"type": "string", "minLength": 1}, "buffer": {"type": "string", "minLength": 1},
+        "chatRelay": {"type": "string", "minLength": 1}, "livekit": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

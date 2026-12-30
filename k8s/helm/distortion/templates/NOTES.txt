@@ -1,0 +1,32 @@
+{{- $name := include "distortion.name" . -}}
+{{- $n := int .Values.replicas -}}
+{{- $first := int .Values.media.portBase -}}
+{{ $n }} Distortion server{{ if gt $n 1 }}s{{ end }}: https://s0.{{ .Values.domain }}{{ if gt $n 1 }} to https://s{{ sub $n 1 }}.{{ .Values.domain }}{{ end }}
+
+1. DNS: point *.{{ .Values.domain }} at your ingress controller.
+{{- if eq .Values.media.type "NodePort" }}
+2. Firewall: open {{ $first }}-{{ add $first (mul 3 $n) -1 }}, UDP and TCP, on the nodes.
+{{- else }}
+2. Firewall: let {{ $first }}-{{ add $first (mul 3 $n) -1 }}, UDP and TCP, through to the load balancers.
+{{- end }}
+3. Wait for the servers:
+     kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ $name }}
+4. Become the owner. This prints the link of every server that has no owner yet. A link works once and changes when
+   its server restarts; whoever opens it first owns the server.
+
+     for n in $(seq 0 {{ sub $n 1 }}); do
+       code=$(kubectl -n {{ .Release.Namespace }} exec {{ $name }}-$n -c gateway -- cat /app/secrets/owner-claim 2>/dev/null) &&
+         echo "https://s$n.{{ .Values.domain }}/invite#t=$code"
+     done
+
+Check the servers from inside the cluster: helm -n {{ .Release.Namespace }} test {{ .Release.Name }}
+{{- if gt $n 8 }}
+
+The public server list shows at most 8 servers of one domain, and at most 4 at one network. The others work by their
+address and by invite.
+{{- end }}
+{{- if and .Values.tls.issuer (gt $n 20) }}
+
+WARNING: tls.issuer asks for {{ $n }} certificates, and Let's Encrypt gives a domain 50 new ones a week. A wildcard
+certificate in tls.secretName avoids that.
+{{- end }}

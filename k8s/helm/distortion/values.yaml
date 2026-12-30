@@ -1,0 +1,61 @@
+# Server N answers at s<N>.<domain>: s0.example.com, s1.example.com, ... Point *.<domain> at your ingress controller.
+domain: ""
+
+# How many servers. Each is complete and separate: its own owner, accounts, chat and disk.
+# Change it here (helm upgrade), not with kubectl scale.
+replicas: 1
+
+# Set one of the two.
+tls:
+  # A TLS Secret in this namespace that covers *.<domain>. Use this one for many servers: Let's Encrypt gives a domain
+  # 50 new certificates a week.
+  secretName: ""
+  # A cert-manager ClusterIssuer that gets each server a certificate of its own.
+  issuer: ""
+
+# Empty: the cluster's default ingress class.
+ingressClassName: ""
+
+storage:
+  size: 20Gi
+  # Empty: the cluster's default storage class.
+  className: ""
+
+# Voice and video. Server N uses three ports from portBase + 3 x N: UDP (media), TCP (media where UDP is blocked) and
+# UDP (relay).
+media:
+  # NodePort: the nodes have public addresses. LoadBalancer: they do not; each server gets a load balancer.
+  type: NodePort
+  # The public IPv4 address of the media ports. Empty: found by itself (the node's public address, or the load
+  # balancer's). Set it when one address serves every server, or when the nodes are behind a NAT.
+  address: ""
+  portBase: 30000
+  # For the load balancer Services, e.g. metallb.io/allow-shared-ip: distortion
+  annotations: {}
+
+# The relay over TLS on port 443, for people whose network lets nothing else out and for calls through a proxy.
+# Needs Traefik (k3s has it). Server N's relay answers at s<N>-turn.<domain>.
+turnTls: false
+
+# Buffered screen sharing: GiB of the node's disk for each server. 0: off.
+bufferGi: 0
+
+# ---------------------------------------------------------------- rarely changed
+
+# Where the ingress controller's requests come from (CIDRs). Requests from elsewhere cannot name another client address.
+trustedProxies: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
+
+# More settings for the gateway, as name: value.
+extraEnv: {}
+
+# Per container, over the chart's defaults: {livekit: {limits: {cpu: "4"}}}. Containers: gateway, keyholder,
+# chat-relay, p2p, gifs, livekit, buffer.
+resources: {}
+
+images:
+  gateway: docker.io/toughspirit/distortion-gateway:56e8db93@sha256:ce7fd123a557c2e6551b4d3b79a706cce39f66681667f1d0a5b9e30239044dff
+  p2p: docker.io/toughspirit/distortion-p2p:17711382@sha256:296e79ef30774c0dab56448dbbc3a6cd967dc7ae4696003b9fd1e32ce39bb3e1
+  gifs: docker.io/toughspirit/distortion-gifs:8b253504@sha256:2c3a078eabe168ed1d497c5b27f94a76b8398bd1da10ece0a316872eab3f58fc
+  buffer: docker.io/toughspirit/distortion-buffer:4c850cf6@sha256:6d2c16c6148727469ffcaef4cd212885e226ef5259d4af24db075f03956002d4
+  chatRelay: docker.io/evoluhq/relay:4.2.14@sha256:5c3659fca1232110c0082f35ee68209f320f6b43435b01693e63fb1c52ef5dc3
+  livekit: docker.io/livekit/livekit-server:v1.13.5@sha256:3497163e15c48fef6e7830c78716f9e9d5edc28abf7aa90b61c86e93bbc306b1
