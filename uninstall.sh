@@ -4,8 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/uninstall.sh | sudo bash
 #   … | sudo bash -s -- --yes      no question
 #
-# Removes the Distortion containers, networks and images, the `distortion` command and its timers, the system
-# settings the installer wrote, the firewall rules the installer added itself, and /opt/distortion with all accounts,
+# Removes the containers the installer made (no other container, and no named volume), their networks and images,
+# the `distortion` command and its timers, the system settings the installer wrote, the firewall rules the installer
+# added itself, and /opt/distortion with all accounts,
 # messages, files, backups and keys. It cannot be undone.
 # Docker stays, and so do the optional server baseline, the hosting provider's firewall and the DNS records.
 #
@@ -19,6 +20,8 @@ set -Eeuo pipefail
 DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
 PROJECT_LABEL="com.docker.compose.project=distortion"
+# The container names install.sh gives (distortion-<name>).
+OWN_CONTAINERS=(gateway keyholder chat-relay p2p gifs livekit caddy buffer)
 ASSUME_YES=0
 
 if [[ -t 2 ]]; then
@@ -75,7 +78,12 @@ remove_docker() {
   step "Containers, networks and images"
   if ! have_docker; then warn "Docker is not running here: no container or image was removed."; return 0; fi
   local ids images=() img kept=0 line
-  ids=$( { docker ps -aq --filter "label=$PROJECT_LABEL"; docker ps -aq --filter "name=^distortion-"; } 2>/dev/null | sort -u)
+  # Only what the installer made: the containers of its compose project in $DS_DIR, and its own container names in
+  # case their labels are gone. Any other container stays, also one whose name starts with "distortion-".
+  ids=$( {
+    docker ps -aq --filter "label=$PROJECT_LABEL" --filter "label=com.docker.compose.project.working_dir=$DS_DIR"
+    for img in "${OWN_CONTAINERS[@]}"; do docker ps -aq --filter "name=^/?distortion-$img\$"; done
+  } 2>/dev/null | sort -u)
   # The images are noted before the containers go: what they ran, and what the pins name.
   for img in $ids; do images+=("$(docker inspect -f '{{.Image}}' "$img" 2>/dev/null || true)"); done
   if [[ -f $DS_DIR/state/images.env ]]; then
@@ -88,9 +96,6 @@ remove_docker() {
   ids=$(docker network ls -q --filter "label=$PROJECT_LABEL" 2>/dev/null || true)
   # shellcheck disable=SC2086
   if [[ -n $ids ]]; then docker network rm $ids >/dev/null 2>&1 || true; fi
-  ids=$(docker volume ls -q --filter "label=$PROJECT_LABEL" 2>/dev/null || true)
-  # shellcheck disable=SC2086
-  if [[ -n $ids ]]; then docker volume rm $ids >/dev/null 2>&1 || true; fi
   for img in $(printf '%s\n' "${images[@]:-}" | sort -u); do
     docker image inspect "$img" >/dev/null 2>&1 || continue
     docker rmi "$img" >/dev/null 2>&1 || kept=$((kept + 1))
