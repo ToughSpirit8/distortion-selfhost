@@ -800,6 +800,46 @@ duckdns_no() {
   warn "$1"
 }
 
+# duckdns_setup -> DUCKDNS_SUB, and DUCKDNS_TOK where a token was given; the name points at this server.
+# DuckDNS's API only moves a name that exists: names are made and deleted on its website, signed in. So a refusal says
+# what to do there, and the questions come again with the last answers as defaults: Enter twice tries again.
+# A name that already points here needs no token.
+duckdns_setup() {
+  local sub=${DUCKDNS_NAME:-} token=${DUCKDNS_TOKEN:-} answer keep
+  say "  Sign in at https://www.duckdns.org and add a name in the \"domains\" list there, or use one you have."
+  say "  Enter that name here, not the email you sign in with. The token is at the top of the same page."
+  while :; do
+    ask "Your DuckDNS name (e.g. myserver for myserver.duckdns.org)" "$sub"
+    if ! answer=$(duckdns_name "$REPLY"); then
+      duckdns_no "'$REPLY' is not a DuckDNS name: it is one from the \"domains\" list on duckdns.org, not your email."
+      continue
+    fi
+    sub=$answer
+    if [[ -n $token ]]; then keep="keeps the one you gave"; else keep="goes on without it"; fi
+    if resolve_a "$sub.duckdns.org" | grep -qxF "$NODE_PUBLIC_IP"; then
+      ok "$sub.duckdns.org already points at $NODE_PUBLIC_IP: the token is only needed to follow a change of the address"
+      ask_opt "Your DuckDNS token (not shown; Enter $keep)" "$token" 1
+      if [[ -z $REPLY ]]; then token=""; break; fi
+    else
+      ask_secret "Your DuckDNS token (not shown while you type or paste${token:+; Enter keeps the one you gave})" "$token"
+    fi
+    REPLY=${REPLY//[[:space:]]/}
+    if [[ ! $REPLY =~ ^[A-Za-z0-9-]+$ ]]; then duckdns_no "That is not a DuckDNS token."; continue; fi
+    token=$REPLY
+    answer=$(curl -fsS --max-time 10 "https://www.duckdns.org/update?domains=$sub&token=$token&ip=$NODE_PUBLIC_IP" || true)
+    case $answer in
+      OK) ok "$sub.duckdns.org now points at $NODE_PUBLIC_IP"; break ;;
+      KO)
+        duckdns_no "DuckDNS refused: $sub is not in this account's \"domains\" list, or the token is wrong."
+        say "    DuckDNS lets nobody create a name with the token, so add it on https://www.duckdns.org (\"add domain\")."
+        say "    A free account holds 5 names: if yours is full, delete one there first, or enter one you already have."
+        say "    If the site says the name is taken, choose another. Then press Enter twice here to try again." ;;
+      *) duckdns_no "DuckDNS did not answer. Press Enter twice to try again." ;;
+    esac
+  done
+  DUCKDNS_SUB=$sub DUCKDNS_TOK=$token
+}
+
 choose_domains() {
   step "Domain names"
   say "  Your server needs three names that point at $NODE_PUBLIC_IP:"
@@ -814,7 +854,7 @@ choose_domains() {
     "Free sslip.io names made from the IP (nothing to set up)" \
     "A free DuckDNS name (you need a duckdns.org account)"
 
-  local base="" kind=$REPLY sub="" token="" answer n gw
+  local base="" kind=$REPLY n gw
   case $kind in
     1)
       # Asked straight: the gateway's name, then the other two pre-filled after its pattern (editable).
@@ -836,26 +876,8 @@ choose_domains() {
       warn "Fine to try Distortion; use your own domain for a server people rely on."
       ;;
     3)
-      say "  Sign in at https://www.duckdns.org. Your names are in the \"domains\" list there: add one if it is empty."
-      say "  Enter that name here, not the email you sign in with. The token is at the top of the same page."
-      while :; do
-        ask "Your DuckDNS name (e.g. myserver for myserver.duckdns.org)" "${DUCKDNS_NAME:-}"
-        if ! sub=$(duckdns_name "$REPLY"); then
-          duckdns_no "'$REPLY' is not a DuckDNS name: it is one from the \"domains\" list on duckdns.org, not your email."
-          continue
-        fi
-        ask_secret "Your DuckDNS token (not shown while you type or paste)" "${DUCKDNS_TOKEN:-}"
-        token=${REPLY//[[:space:]]/}
-        if [[ ! $token =~ ^[A-Za-z0-9-]+$ ]]; then duckdns_no "That is not a DuckDNS token."; continue; fi
-        answer=$(curl -fsS --max-time 10 "https://www.duckdns.org/update?domains=$sub&token=$token&ip=$NODE_PUBLIC_IP" || true)
-        case $answer in
-          OK) break ;;
-          KO) duckdns_no "DuckDNS refused: $sub is not in this account's \"domains\" list, or the token is wrong." ;;
-          *) duckdns_no "DuckDNS did not answer. Try again in a moment." ;;
-        esac
-      done
-      ok "$sub.duckdns.org now points at $NODE_PUBLIC_IP (the token is not saved; run this again if your IP changes)"
-      base="$sub.duckdns.org"
+      duckdns_setup
+      base="$DUCKDNS_SUB.duckdns.org"
       ;;
   esac
   if [[ -n $base ]]; then
@@ -867,7 +889,6 @@ choose_domains() {
     die "The three names must be different."
 
   DOMAIN_KIND=$kind
-  if [[ $kind == 3 ]]; then DUCKDNS_SUB=$sub; DUCKDNS_TOK=$token; fi
   if [[ $kind == 1 ]] && ! cloudflare_offer; then
     say ""
     say "  Create these DNS records at your domain provider (type A, value $NODE_PUBLIC_IP):"
@@ -1132,7 +1153,9 @@ settings() {
       DISTORTION_IP_WATCH=on
       DISTORTION_DUCKDNS_NAME=$DUCKDNS_SUB; DISTORTION_DUCKDNS_TOKEN=$DUCKDNS_TOK
       DISTORTION_CLOUDFLARE_TOKEN=$CLOUDFLARE_TOKEN
-      if [[ $DOMAIN_KIND == 1 && -z $CLOUDFLARE_TOKEN ]]; then
+      if [[ $DOMAIN_KIND == 3 && -z $DUCKDNS_TOK ]]; then
+        warn "Without the DuckDNS token the name is not moved: after a change, update it on duckdns.org yourself."
+      elif [[ $DOMAIN_KIND == 1 && -z $CLOUDFLARE_TOKEN ]]; then
         warn "Your DNS records are not managed here: after a change, point them at the new address yourself."
       fi
     fi
