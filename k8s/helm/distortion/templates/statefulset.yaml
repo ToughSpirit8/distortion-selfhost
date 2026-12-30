@@ -76,6 +76,26 @@ spec:
             - {name: token, mountPath: /var/run/secrets/setup, readOnly: true}
             {{- end }}
       containers:
+        # First, so that the gateway finds it at its start.
+        - name: livekit
+          image: {{ $v.images.livekit }}
+          args: [--config, /run/distortion/livekit.yaml]
+          ports:
+            - {name: livekit, containerPort: 7880}
+          readinessProbe:
+            tcpSocket: {port: livekit}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: livekit}
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            failureThreshold: 6
+          securityContext: {{- $sc | nindent 12 }}
+            readOnlyRootFilesystem: true
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "livekit" "default" (dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "memory" "1Gi"))) | nindent 12 }}
+          volumeMounts:
+            - {name: run, mountPath: /run/distortion, readOnly: true}
+
         - name: gateway
           image: {{ $v.images.gateway }}
           command: [/bin/sh, -c, ". /run/distortion/gateway.env; exec /app/ds-gateway"]
@@ -207,24 +227,6 @@ spec:
             - {name: data, subPath: gifs-keys, mountPath: /keys}
             - {name: tmp, subPath: gifs, mountPath: /tmp}
 
-        - name: livekit
-          image: {{ $v.images.livekit }}
-          args: [--config, /run/distortion/livekit.yaml]
-          ports:
-            - {name: livekit, containerPort: 7880}
-          readinessProbe:
-            tcpSocket: {port: livekit}
-            periodSeconds: 5
-          livenessProbe:
-            tcpSocket: {port: livekit}
-            initialDelaySeconds: 60
-            periodSeconds: 20
-            failureThreshold: 6
-          securityContext: {{- $sc | nindent 12 }}
-            readOnlyRootFilesystem: true
-          resources: {{- include "distortion.resources" (dict "root" $ "name" "livekit" "default" (dict "requests" (dict "cpu" "50m" "memory" "64Mi") "limits" (dict "memory" "1Gi"))) | nindent 12 }}
-          volumeMounts:
-            - {name: run, mountPath: /run/distortion, readOnly: true}
         {{- if $v.bufferGi }}
 
         # It asks for its disk, so a node never gets more buffers than it has room for.

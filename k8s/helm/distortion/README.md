@@ -1,7 +1,7 @@
 # Distortion on Kubernetes
 
 A Helm chart that runs one or many Distortion servers. Each server is one pod with the whole stack in it (gateway, chat
-relay, key holder, p2p, GIFs, LiveKit), and has its own address, owner, accounts and disk.
+relay, key holder, p2p, GIFs and sounds from links, LiveKit), and has its own address, owner, accounts and disk.
 
 ```sh
 helm install distortion oci://ghcr.io/toughspirit8/charts/distortion \
