@@ -17,19 +17,22 @@ spec:
     seccompProfile: {type: RuntimeDefault}
   containers:
     - name: test
-      image: {{ .Values.images.gateway }}
+      # The gateway's image has no list of certificate authorities; the relay's has one, and Node.
+      image: {{ .Values.images.chatRelay }}
       securityContext: {{- include "distortion.securityContext" . | nindent 8 }}
       command:
-        - /bin/sh
-        - -c
+        - node
+        - -e
         - |
-          bad=0; n=0
-          while [ $n -lt {{ .Values.replicas }} ]; do
-            host=s$n.{{ .Values.domain }}
-            gateway=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$host/readyz")
-            livekit=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$host/rtc/validate")
-            # Without a token LiveKit answers 401: that is LiveKit answering.
-            if [ "$gateway" = 200 ] && [ "$livekit" = 401 ]; then echo "ok   $host"; else echo "FAIL $host: gateway $gateway, livekit $livekit"; bad=1; fi
-            n=$((n + 1))
-          done
-          exit $bad
+          const status = (url) => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10000) })
+            .then((answer) => answer.status, (error) => error.cause?.code ?? error.name);
+          const check = async (n) => {
+            const host = `s${n}.{{ .Values.domain }}`;
+            const [gateway, livekit] = await Promise.all([status(`https://${host}/readyz`), status(`https://${host}/rtc/validate`)]);
+            // Without a token LiveKit answers 401: that is LiveKit answering.
+            const ok = gateway === 200 && livekit === 401;
+            console.log(ok ? `ok   ${host}` : `FAIL ${host}: gateway ${gateway}, livekit ${livekit}`);
+            return ok;
+          };
+          Promise.all(Array.from({ length: {{ .Values.replicas }} }, (_, n) => check(n)))
+            .then((all) => process.exit(all.every(Boolean) ? 0 : 1));
