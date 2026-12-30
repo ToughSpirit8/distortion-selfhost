@@ -26,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-27.2"
+SCRIPT_VERSION="2026-12-30.1"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -72,6 +72,23 @@ history_log() {
   mkdir -p "$DS_DIR/state"
   printf '%s %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*" >>"$DS_DIR/state/history.log"
 }
+
+# The firewall rules this script added itself, one a line: "ufw 7881/tcp" or "iptables tcp 50000:51000". A rule that
+# was there before the install is never written here, so uninstall.sh closes only what Distortion opened.
+firewall_record() { # ufw|iptables rule…
+  local f="$DS_DIR/state/firewall" line="$*"
+  mkdir -p "$DS_DIR/state"
+  if ! grep -qxF -- "$line" "$f" 2>/dev/null; then printf '%s\n' "$line" >>"$f"; fi
+  chmod 600 "$f"
+}
+firewall_forget() { # ufw|iptables rule…
+  local f="$DS_DIR/state/firewall" line="$*" rest
+  [[ -f $f ]] || return 0
+  rest=$(grep -vxF -- "$line" "$f" || true)
+  if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$f"; else : >"$f"; fi
+}
+# ufw_has rule -> 0 when the owner's ufw rules already allow it, written the same way
+ufw_has() { ufw show added 2>/dev/null | grep -qxF -- "ufw allow $1"; }
 
 # ================================================================ input (from the terminal: under curl|bash, stdin is this script)
 
@@ -891,10 +908,16 @@ open_swarm_port() {
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
     if ufw status 2>/dev/null | grep -qE '^7881(/tcp)? +ALLOW'; then
       if ufw status 2>/dev/null | grep -qE "^$SWARM_PORT/tcp +ALLOW"; then
-        ufw delete allow "$SWARM_PORT/tcp" >/dev/null 2>&1 && history_log "ufw: closed TCP $SWARM_PORT (no longer used)"
+        if ufw delete allow "$SWARM_PORT/tcp" >/dev/null 2>&1; then
+          firewall_forget ufw "$SWARM_PORT/tcp"
+          history_log "ufw: closed TCP $SWARM_PORT (no longer used)"
+        fi
       fi
       if ! ufw status 2>/dev/null | grep -qE "^$SWARM_PORT(/udp)? +ALLOW"; then
-        ufw allow "$SWARM_PORT/udp" >/dev/null 2>&1 && history_log "ufw: opened UDP $SWARM_PORT (release swarm)"
+        if ufw allow "$SWARM_PORT/udp" >/dev/null 2>&1; then
+          firewall_record ufw "$SWARM_PORT/udp"
+          history_log "ufw: opened UDP $SWARM_PORT (release swarm)"
+        fi
       fi
     fi
     return 0
@@ -903,10 +926,14 @@ open_swarm_port() {
   iptables -C INPUT -p tcp --dport 7881 -j ACCEPT 2>/dev/null || return 0
   local changed=0
   if iptables -C INPUT -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null; then
-    iptables -D INPUT -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null && changed=1
+    if iptables -D INPUT -p tcp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null; then
+      changed=1; firewall_forget iptables tcp "$SWARM_PORT"
+    fi
   fi
   if ! iptables -C INPUT -p udp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null; then
-    iptables -I INPUT 1 -p udp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null && changed=1
+    if iptables -I INPUT 1 -p udp --dport "$SWARM_PORT" -j ACCEPT 2>/dev/null; then
+      changed=1; firewall_record iptables udp "$SWARM_PORT"
+    fi
   fi
   [[ $changed == 1 ]] || return 0
   if command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true
@@ -920,7 +947,12 @@ firewall() {
     say "  ufw is active. Distortion needs: $(firewall_rules | tr "\n" " ")"
     if confirm "Open them in ufw?" y; then
       local r
-      while IFS= read -r r; do ufw allow "$r" >/dev/null; done < <(firewall_rules)
+      # Only a rule that was not there is added and remembered: uninstall.sh closes those and no others.
+      while IFS= read -r r; do
+        if ufw_has "$r"; then continue; fi
+        ufw allow "$r" >/dev/null
+        firewall_record ufw "$r"
+      done < <(firewall_rules)
       ok "ufw rules added"
     else
       warn "Open them yourself, or calls will not connect."
@@ -942,7 +974,9 @@ fix_iptables() {
   if ! confirm "Allow Distortion's ports in iptables?" y; then warn "Open them yourself, or calls will not connect."; return 0; fi
   for p in $(open_ports); do
     proto=${p%%:*}; port=${p#*:}; port=${port/-/:}
-    iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
+    if iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then continue; fi
+    iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT
+    firewall_record iptables "$proto" "$port"
   done
   if command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1; then
     ok "iptables rules added, and saved for the next boot"
