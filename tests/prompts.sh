@@ -47,18 +47,19 @@ wait_dns() { :; }
 NODE_PUBLIC_IP=203.0.113.7; GATEWAY_DOMAIN=; LIVEKIT_DOMAIN=; TURN_DOMAIN=
 choose_domains
 echo \"\$GATEWAY_DOMAIN \$DUCKDNS_SUB <\$DUCKDNS_TOK>\" >\$OUT"
-# An email; then a name that is not on the account yet; added there, Enter twice tries it again.
-answer "$stub" 3 me@example.com https://MyServer.duckdns.org/ tok-1 '' ''
-got 'gateway.myserver.duckdns.org myserver <tok-1>' "a refused name is tried again with Enter"
+# An email; then a name that is not on the account yet; added there, it is tried again.
+answer "$stub" 3 me@example.com https://MyServer.duckdns.org/ tok-1 '' tok-1
+got 'gateway.myserver.duckdns.org myserver <tok-1>' "a refused name is tried again"
 grep -q 'not your email' "$work/screen" || fail "an email is not explained"
 grep -q 'myserver is not in this account' "$work/screen" || fail "a refused name is not explained"
-grep -q 'holds 5 names' "$work/screen" || fail "the limit of names is not explained"
-# Another name after a refusal, with the token kept.
-answer "$stub" 3 other tok-1 myserver ''
-got 'gateway.myserver.duckdns.org myserver <tok-1>' "another name keeps the token"
-grep -q 'Enter keeps the one you gave' "$work/screen" || fail "keeping the token is not offered"
-# A name that already points here needs no token.
+grep -q 'token is optional' "$work/screen" || fail "the token is not said to be optional"
+if grep -q 'tok-1' <(grep -v '^tok-1' "$work/screen"); then fail "the token is printed"; fi
+# No token: a name that points here goes on in silence, another one is said to need its address set.
 answer "$stub" 3 here ''
-got 'gateway.here.duckdns.org here <>' "a name that points here needs no token"
+got 'gateway.here.duckdns.org here <>' "no token, the name points here"
+if grep -q 'Set the "current ip"' "$work/screen"; then fail "asked to set an address that is right"; fi
+answer "$stub" 3 other ''
+got 'gateway.other.duckdns.org other <>' "no token, the name points elsewhere"
+grep -q 'Set the "current ip" of other to 203.0.113.7' "$work/screen" || fail "the address to set is not said"
 }
-echo 'PASS: DuckDNS: a refusal is explained and tried again on Enter; a name that points here needs no token'
+echo 'PASS: DuckDNS: the token is optional and explained; a refusal is explained and asked again'

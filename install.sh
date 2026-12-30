@@ -800,14 +800,13 @@ duckdns_no() {
   warn "$1"
 }
 
-# duckdns_setup -> DUCKDNS_SUB, and DUCKDNS_TOK where a token was given; the name points at this server.
-# DuckDNS's API only moves a name that exists: names are made and deleted on its website, signed in. So a refusal says
-# what to do there, and the questions come again with the last answers as defaults: Enter twice tries again.
-# A name that already points here needs no token.
+# duckdns_setup -> DUCKDNS_SUB, and DUCKDNS_TOK where a token was given. The token is optional: with it this script
+# sets the name's address, without it the owner does that on duckdns.org (wait_dns checks it either way). It cannot
+# create a name: DuckDNS does that only on its website. After a refusal the questions come again with the last answers
+# as defaults.
 duckdns_setup() {
   local sub=${DUCKDNS_NAME:-} token=${DUCKDNS_TOKEN:-} answer keep
-  say "  Sign in at https://www.duckdns.org and add a name in the \"domains\" list there, or use one you have."
-  say "  Enter that name here, not the email you sign in with. The token is at the top of the same page."
+  say "  Create the name on https://www.duckdns.org first (sign in, then \"add domain\"), or use one you have there."
   while :; do
     ask "Your DuckDNS name (e.g. myserver for myserver.duckdns.org)" "$sub"
     if ! answer=$(duckdns_name "$REPLY"); then
@@ -815,26 +814,30 @@ duckdns_setup() {
       continue
     fi
     sub=$answer
-    if [[ -n $token ]]; then keep="keeps the one you gave"; else keep="goes on without it"; fi
-    if resolve_a "$sub.duckdns.org" | grep -qxF "$NODE_PUBLIC_IP"; then
-      ok "$sub.duckdns.org already points at $NODE_PUBLIC_IP: the token is only needed to follow a change of the address"
-      ask_opt "Your DuckDNS token (not shown; Enter $keep)" "$token" 1
-      if [[ -z $REPLY ]]; then token=""; break; fi
-    else
-      ask_secret "Your DuckDNS token (not shown while you type or paste${token:+; Enter keeps the one you gave})" "$token"
+    say ""
+    say "  The DuckDNS token is optional. It is only used to set the address of $sub.duckdns.org for you:"
+    say "    - now, to $NODE_PUBLIC_IP;"
+    say "    - later, if this server's address changes and you let the script follow it (asked further on). Only then"
+    say "      is the token saved, in $DS_DIR/.env, which only root can read."
+    say "  Without it, you set the address on duckdns.org yourself. The token is shown there after you sign in."
+    if [[ -n $token ]]; then keep="Enter keeps the one you gave"; else keep="Enter to go on without it"; fi
+    ask_opt "DuckDNS token (optional, not shown; $keep)" "$token" 1
+    token=${REPLY//[[:space:]]/}
+    if [[ -z $token ]]; then
+      if ! resolve_a "$sub.duckdns.org" | grep -qxF "$NODE_PUBLIC_IP"; then
+        warn "Set the \"current ip\" of $sub to $NODE_PUBLIC_IP on duckdns.org now."
+      fi
+      break
     fi
-    REPLY=${REPLY//[[:space:]]/}
-    if [[ ! $REPLY =~ ^[A-Za-z0-9-]+$ ]]; then duckdns_no "That is not a DuckDNS token."; continue; fi
-    token=$REPLY
+    if [[ ! $token =~ ^[A-Za-z0-9-]+$ ]]; then token=""; duckdns_no "That is not a DuckDNS token."; continue; fi
     answer=$(curl -fsS --max-time 10 "https://www.duckdns.org/update?domains=$sub&token=$token&ip=$NODE_PUBLIC_IP" || true)
     case $answer in
       OK) ok "$sub.duckdns.org now points at $NODE_PUBLIC_IP"; break ;;
       KO)
-        duckdns_no "DuckDNS refused: $sub is not in this account's \"domains\" list, or the token is wrong."
-        say "    DuckDNS lets nobody create a name with the token, so add it on https://www.duckdns.org (\"add domain\")."
-        say "    A free account holds 5 names: if yours is full, delete one there first, or enter one you already have."
-        say "    If the site says the name is taken, choose another. Then press Enter twice here to try again." ;;
-      *) duckdns_no "DuckDNS did not answer. Press Enter twice to try again." ;;
+        # The token may be the wrong part: it is asked for again, and Enter then goes on without one.
+        token=""
+        duckdns_no "DuckDNS refused: $sub is not in this account's \"domains\" list, or the token is wrong. Check both on duckdns.org." ;;
+      *) duckdns_no "DuckDNS did not answer. Try again, or go on without the token." ;;
     esac
   done
   DUCKDNS_SUB=$sub DUCKDNS_TOK=$token

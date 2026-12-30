@@ -102,7 +102,7 @@ The script offers three ways to get them:
   - **DNS at Cloudflare:** the script notices and offers to create the records itself. Paste an API token made with the "Edit zone DNS" template.
   - **Cloudflare's proxy:** it has to be off ("DNS only", grey cloud), because voice can't pass through it. The script tells you when a name still goes through the proxy.
 - **sslip.io**: free names made from your IP, with nothing to set up. Good for trying Distortion out. Because the names are shared, certificates can hit Let's Encrypt's weekly limits.
-- **DuckDNS**: a free `yourname.duckdns.org`. Sign in at duckdns.org, add a name in the "domains" list there, and give the installer that name (not your email) and the token shown on the same page. DuckDNS lets a token only move a name, so names are added and deleted (5 at most on a free account) on its website. The script sets the IP for you (a name that already points at the server needs no token) and uses `gateway.yourname.duckdns.org` and so on.
+- **DuckDNS**: a free `yourname.duckdns.org`. Create the name on duckdns.org first and give the installer that name (not your email). The token is optional: with it, the script sets the address of the name for you, now and (if you let it) whenever the address changes. Without it, set the address on duckdns.org yourself. The server uses `gateway.yourname.duckdns.org` and so on.
 
 If a name points somewhere else, the script tells you which address it found and what to change it to.
 
@@ -351,7 +351,7 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/ma
 |---|---|
 | `DOMAIN_MODE` | `own`, `sslip` or `duckdns` |
 | `GATEWAY_DOMAIN` | The gateway's name for `own`. The other two follow its pattern unless set below |
-| `DUCKDNS_NAME`, `DUCKDNS_TOKEN` | For `duckdns` |
+| `DUCKDNS_NAME`, `DUCKDNS_TOKEN` | For `duckdns`. The token is optional: without it, point the name at the server yourself first |
 | `GATEWAY_DOMAIN`, `LIVEKIT_DOMAIN`, `TURN_DOMAIN` | Set the three names exactly |
 | `ACME_EMAIL` | Your email (optional) |
 | `CLOUDFLARE_API_TOKEN` | Create the DNS records at Cloudflare |
