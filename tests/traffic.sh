@@ -81,7 +81,10 @@ echo 'PASS: the month starts on the provider'"'"'s day, days and months are the 
 [[ $(traffic_state $((9800000 * G)) 0 $((10000000 * G)) 0) == standby ]] || fail "the largest limit overflows"
 [[ $(traffic_json soft 1798761600 2027-01-01 $((310 * G)) $((2000 * G))) == '{"v":1,"state":"soft","until":1798761600,"untilDay":"2027-01-01","monthUsed":310000000000,"monthLimit":2000000000000}' &&
   $(traffic_json standby 1798761600 2027-01-01) == '{"v":1,"state":"standby","until":1798761600,"untilDay":"2027-01-01","monthUsed":0,"monthLimit":0}' &&
-  $(traffic_json normal 0 '') == '{"v":1,"state":"normal","until":0}' ]] || fail "the state file's text"
+  $(traffic_json normal 0 '') == '{"v":1,"state":"normal","until":0}' &&
+  $(traffic_json normal 0 '' 5 10 ',"at":1') == '{"v":1,"state":"normal","until":0,"monthUsed":5,"monthLimit":10,"at":1}' &&
+  $(traffic_json soft 9 2027-01-01 5 10 ',"at":1') == '{"v":1,"state":"soft","until":9,"untilDay":"2027-01-01","monthUsed":5,"monthLimit":10,"at":1}' ]] ||
+  fail "the state file's text"
 echo 'PASS: standby at 98 % of the month, the day'"'"'s limit at the limit, standby first; the file says the state and its end'
 
 # ---- one reading after another
@@ -160,6 +163,11 @@ docker() {
 stack_up() { echo "up" >>"$work/docker"; }
 asked() { tr '\n' ',' <"$work/docker"; }
 state_json() { cat "$DS_DIR/$TRAFFIC_DIR_NAME/state.json"; }
+# counts dayUsed dayEnds monthEnds -> what the file says of the counts now, with the 10 GB a month and 1 GB a day below
+counts() {
+  printf ',"at":%s,"count":"out","dayUsed":%s,"dayLimit":1000000000,"dayEnds":%s,"monthStop":9800000000,"monthEnds":%s}' \
+    "$NOW" "$1" "$(at "$2")" "$(at "$3")"
+}
 events() { cat "$DS_DIR/state/history.log" 2>/dev/null || true; }
 DISTORTION_TRAFFIC_MONTH_GB=10 DISTORTION_TRAFFIC_DAY_GB=1 DISTORTION_TRAFFIC_COUNT=out DISTORTION_TRAFFIC_RESET_DAY=1 DISTORTION_TRAFFIC_IFACE=""
 
@@ -168,14 +176,15 @@ DISTORTION_TRAFFIC_MONTH_GB=10 DISTORTION_TRAFFIC_DAY_GB=1 DISTORTION_TRAFFIC_CO
 [[ -z $(ls "$DS_DIR/state") && ! -e $DS_DIR/$TRAFFIC_DIR_NAME ]] || fail "a tick without limits wrote something"
 
 reading 0 $((5 * G)); traffic_tick
-[[ $(state_json) == '{"v":1,"state":"normal","until":0}' && -z $(asked) ]] || fail "the first tick: $(state_json) $(asked)"
+[[ $(state_json) == '{"v":1,"state":"normal","until":0,"monthUsed":0,"monthLimit":10000000000'"$(counts 0 '2026-12-10 21:00:00' '2026-12-31 21:00:00')" && -z $(asked) ]] ||
+  fail "the first tick: $(state_json) $(asked)"
 [[ $(stat -c %a "$DS_DIR/$TRAFFIC_DIR_NAME") == 755 && $(stat -c %a "$DS_DIR/$TRAFFIC_DIR_NAME/state.json") == 644 &&
   $(ls -A "$DS_DIR/$TRAFFIC_DIR_NAME") == state.json ]] || fail "the published file: its mode, or a file left beside it"
 [[ $(traffic_status_line) == 'Traffic: today 0 of 1 GB, this month 0 of 10 GB; within the limits' ]] || fail "the status line: $(traffic_status_line)"
 
 # The day's limit: the file says soft; no container is touched.
 NOW=$((NOW + 60)); reading 0 $((5 * G + 12 * G / 10)); traffic_tick
-[[ $(state_json) == "{\"v\":1,\"state\":\"soft\",\"until\":$(at '2026-12-10 21:00:00'),\"untilDay\":\"2026-12-11\",\"monthUsed\":1200000000,\"monthLimit\":10000000000}" && -z $(asked) ]] ||
+[[ $(state_json) == "{\"v\":1,\"state\":\"soft\",\"until\":$(at '2026-12-10 21:00:00'),\"untilDay\":\"2026-12-11\",\"monthUsed\":1200000000,\"monthLimit\":10000000000$(counts 1200000000 '2026-12-10 21:00:00' '2026-12-31 21:00:00')" && -z $(asked) ]] ||
   fail "the day's limit: $(state_json) $(asked)"
 [[ $(events) == *"the day's limit is reached"*"until 2026-12-11"* ]] || fail "the history of the day's limit: $(events)"
 [[ $(traffic_status_line) == "Traffic: today 1.2 of 1 GB, this month 1.2 of 10 GB; the day's limit is reached: streams at 720p30, no release sharing until 2026-12-11" ]] ||
@@ -185,7 +194,7 @@ traffic_held livekit && fail "LiveKit counts as stopped on purpose while only th
 # The month's limit (98 %): what carries traffic stops, the gateway restarts once, the file says standby.
 NOW=$(at '2026-12-12 10:00:00'); reading 0 $((5 * G + 99 * G / 10)); traffic_tick
 [[ $(asked) == 'stop livekit,stop p2p,stop buffer,restart gateway,' ]] || fail "going on standby asked: $(asked)"
-[[ $(state_json) == "{\"v\":1,\"state\":\"standby\",\"until\":$(at '2026-12-31 21:00:00'),\"untilDay\":\"2027-01-01\",\"monthUsed\":9900000000,\"monthLimit\":10000000000}" ]] || fail "standby: $(state_json)"
+[[ $(state_json) == "{\"v\":1,\"state\":\"standby\",\"until\":$(at '2026-12-31 21:00:00'),\"untilDay\":\"2027-01-01\",\"monthUsed\":9900000000,\"monthLimit\":10000000000$(counts 8700000000 '2026-12-12 21:00:00' '2026-12-31 21:00:00')" ]] || fail "standby: $(state_json)"
 [[ -f $DS_DIR/state/traffic-standby && $(events) == *"on standby until 2027-01-01"* ]] || fail "standby left no mark or no history"
 [[ $(traffic_status_line) == *"; ON STANDBY until 2027-01-01: the month's limit is reached" ]] || fail "the status line on standby: $(traffic_status_line)"
 traffic_standby || fail "traffic_standby on standby"
@@ -212,12 +221,24 @@ TRAFFIC_LOCKED=1 traffic_tick
 # The provider's month starts again: everything is started, once.
 RUNNING=" gateway "; : >"$work/docker"
 NOW=$(at '2026-12-31 21:00:20'); traffic_tick
-[[ $(asked) == 'up,' && $(state_json) == '{"v":1,"state":"normal","until":0}' && ! -e $DS_DIR/state/traffic-standby ]] ||
+[[ $(asked) == 'up,' && $(state_json) == '{"v":1,"state":"normal","until":0,"monthUsed":0,"monthLimit":10000000000'"$(counts 0 '2027-01-01 21:00:00' '2027-01-31 21:00:00')" && ! -e $DS_DIR/state/traffic-standby ]] ||
   fail "the end of standby: $(asked) $(state_json)"
 [[ $(events) == *"standby is over, the server runs again"* ]] || fail "the history of the end of standby"
 NOW=$((NOW + 60)); traffic_tick
 [[ $(asked) == 'up,' ]] || fail "the server was started twice: $(asked)"
 traffic_standby && fail "traffic_standby after the month began"
+# Only a day's limit, both directions: the month has no limit and no standby. An end that cannot be worked out leaves
+# the counts out, and the state still holds.
+(
+  DISTORTION_TRAFFIC_MONTH_GB="" DISTORTION_TRAFFIC_COUNT=both
+  traffic_load
+  [[ $(traffic_counts) == *'"count":"both"'*'"dayLimit":1000000000,'*'"monthStop":0,'* ]] || fail "only a day's limit: $(traffic_counts)"
+  traffic_midnight() { return 1; }
+  [[ -z $(traffic_counts) ]] || fail "counts without an end: $(traffic_counts)"
+  TR_STATE=soft TR_UNTIL=9 TR_UNTIL_DAY=2027-01-02 DS_DIR="$work/noend"
+  traffic_publish || fail "the state is not published without the counts"
+  [[ $(state_json) == '{"v":1,"state":"soft","until":9,"untilDay":"2027-01-02","monthUsed":'*',"monthLimit":0}' ]] || fail "the state without the counts: $(state_json)"
+) || exit 1
 # An interface whose counters cannot be read: noted once, nothing counted, nothing broken.
 : >"$work/docker"; before=$(cat "$(traffic_file)")
 (DISTORTION_TRAFFIC_IFACE=wan9; traffic_tick; traffic_tick)

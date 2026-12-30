@@ -26,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-30.3"
+SCRIPT_VERSION="2026-12-30.4"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -2492,8 +2492,8 @@ buffer_nightly() {
 #     calls go on, a stream is held to 720p at 30 fps and the release swarm gives nothing, until the next day.
 # The host counts, because LiveKit and Caddy run on the host's network: `distortion traffic tick` (a systemd timer,
 # every minute) reads the public interface's counters, adds what moved to the day and the month, and writes what
-# holds now to $DS_DIR/traffic/state.json, which the gateway and distortion-p2p read (mounted read-only). A state
-# carries its own end, so a server whose timer died opens again by itself.
+# holds now, with the counts, to $DS_DIR/traffic/state.json, which the gateway and distortion-p2p read (mounted
+# read-only). A state carries its own end, so a server whose timer died opens again by itself.
 # Sizes are whole decimal GB (10^9 bytes), the smaller of the two units a provider may mean.
 TRAFFIC_DIR_NAME=traffic
 TRAFFIC_HELD=(livekit p2p buffer)   # stopped while the server is on standby
@@ -2594,11 +2594,32 @@ traffic_state() {
   else printf normal; fi
 }
 
-# traffic_json state until untilDay monthUsed monthLimit -> the file the gateway and distortion-p2p read. The last two
-# are bytes: what the month has counted and the month's limit (0: none), which the gateway shows to the server's users.
+# traffic_counts -> the rest of what the file says while limits are set, in every state: when this was counted, which
+# direction counts, the day's bytes, limit and end, and the month's end and the bytes at which standby begins (a limit
+# of 0: none). Nothing without limits, before the first reading, or when an end cannot be worked out: a file that does
+# not read is no limit to its readers, so a field that failed must never get into it.
+traffic_counts() {
+  local now zone day_ends month_ends count=both
+  if ! traffic_enabled || [[ -z $TR_DAY || -z $TR_MONTH ]]; then return 0; fi
+  if [[ $DISTORTION_TRAFFIC_COUNT == out ]]; then count=out; fi
+  zone=$(traffic_zone)
+  now=$(traffic_now) || return 0
+  day_ends=$(traffic_midnight "$(traffic_day_next "$TR_DAY")" "$zone") || return 0
+  month_ends=$(traffic_midnight "$(traffic_month_next "$TR_MONTH")" "$zone") || return 0
+  if [[ ! $now =~ ^[0-9]+$ || ! $day_ends =~ ^[0-9]+$ || ! $month_ends =~ ^[0-9]+$ ]]; then return 0; fi
+  printf ',"at":%s,"count":"%s","dayUsed":%s,"dayLimit":%s,"dayEnds":%s,"monthStop":%s,"monthEnds":%s' \
+    "$now" "$count" "$TR_DAY_BYTES" "$(($(traffic_gb "$DISTORTION_TRAFFIC_DAY_GB") * TRAFFIC_GB))" "$day_ends" \
+    "$(($(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") * TRAFFIC_GB / 100 * TRAFFIC_STANDBY_PCT))" "$month_ends"
+}
+
+# traffic_json state until untilDay monthUsed monthLimit [counts] -> the file the gateway and distortion-p2p read.
+# monthUsed and monthLimit are bytes: what the month has counted and the month's limit (0: none). counts is what
+# traffic_counts says; the gateway shows it to whoever may see the members' usage.
 traffic_json() {
   if [[ $1 == soft || $1 == standby ]]; then
-    printf '{"v":1,"state":"%s","until":%s,"untilDay":"%s","monthUsed":%s,"monthLimit":%s}\n' "$1" "$2" "$3" "${4:-0}" "${5:-0}"
+    printf '{"v":1,"state":"%s","until":%s,"untilDay":"%s","monthUsed":%s,"monthLimit":%s%s}\n' "$1" "$2" "$3" "${4:-0}" "${5:-0}" "${6:-}"
+  elif [[ -n ${6:-} ]]; then
+    printf '{"v":1,"state":"normal","until":0,"monthUsed":%s,"monthLimit":%s%s}\n' "${4:-0}" "${5:-0}" "$6"
   else printf '{"v":1,"state":"normal","until":0}\n'; fi
 }
 
@@ -2633,14 +2654,15 @@ traffic_store() {
   fi
 }
 
-# traffic_publish: what holds now, for the gateway and distortion-p2p. The folder is root's and they have it
-# read-only; the file is replaced in one step, so they never read half of one.
+# traffic_publish: what holds now and what was counted, for the gateway and distortion-p2p. The folder is root's and
+# they have it read-only; the file is replaced in one step, so they never read half of one.
 traffic_publish() {
-  local d="$DS_DIR/$TRAFFIC_DIR_NAME" tmp
+  local d="$DS_DIR/$TRAFFIC_DIR_NAME" tmp counts
+  counts=$(traffic_counts) || counts=""
   if ! { mkdir -p "$d" && chmod 755 "$d"; }; then return 1; fi
   tmp=$(mktemp "$d/.state.XXXXXX") || return 1
   if ! { traffic_json "$TR_STATE" "$TR_UNTIL" "$TR_UNTIL_DAY" "$TR_MONTH_BYTES" \
-    "$(($(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") * TRAFFIC_GB))" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$d/state.json"; }; then
+    "$(($(traffic_gb "$DISTORTION_TRAFFIC_MONTH_GB") * TRAFFIC_GB))" "$counts" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$d/state.json"; }; then
     rm -f -- "$tmp"
     return 1
   fi
