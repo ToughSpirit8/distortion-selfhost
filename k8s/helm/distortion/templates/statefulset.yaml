@@ -37,7 +37,7 @@ spec:
       terminationGracePeriodSeconds: 60
       nodeSelector:
         kubernetes.io/os: linux
-        # The gifs and buffer images are built for amd64 only.
+        # The external-integrations and buffer images are built for amd64 only.
         kubernetes.io/arch: amd64
       securityContext:
         runAsUser: 1654
@@ -187,21 +187,21 @@ spec:
             - {name: data, subPath: p2p, mountPath: /data}
             - {name: tmp, subPath: p2p, mountPath: /tmp}
 
-        - name: gifs
-          image: {{ $v.images.gifs }}
+        - name: external-integrations
+          image: {{ $v.images.externalIntegrations }}
           env:
             - {name: Gifs__GifsDir, value: /data}
             - {name: Gifs__Listen, value: "127.0.0.1:8098"}
             - {name: Gifs__KeyFile, value: /keys/provider-keys.key}
           livenessProbe:
-            exec: {command: [/usr/local/bin/distortion-gifs, healthcheck]}
+            exec: {command: [/usr/local/bin/distortion-external-integrations, healthcheck]}
             initialDelaySeconds: 30
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 6
           securityContext: {{- $sc | nindent 12 }}
             readOnlyRootFilesystem: true
-          resources: {{- include "distortion.resources" (dict "root" $ "name" "gifs" "default" (dict "requests" (dict "cpu" "5m" "memory" "16Mi") "limits" (dict "memory" "256Mi"))) | nindent 12 }}
+          resources: {{- include "distortion.resources" (dict "root" $ "name" "external-integrations" "default" (dict "requests" (dict "cpu" "5m" "memory" "16Mi") "limits" (dict "memory" "256Mi"))) | nindent 12 }}
           volumeMounts:
             - {name: data, subPath: gifs, mountPath: /data}
             - {name: data, subPath: gifs-keys, mountPath: /keys}

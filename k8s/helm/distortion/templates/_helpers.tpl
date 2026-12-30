@@ -25,7 +25,7 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- else if gt $last 39999 }}{{ fail (printf "The media ports end at %d: they must stay under 40000, where the relay's own ports begin." $last) }}{{ end -}}
 {{- end -}}
 
-{{/* resources of a container: the chart's defaults under the values. (dict "root" $ "name" "gifs" "default" (dict ...)) */}}
+{{/* resources of a container: the chart's defaults under the values. (dict "root" $ "name" "external-integrations" "default" (dict ...)) */}}
 {{- define "distortion.resources" -}}
 {{- $own := get .root.Values.resources .name | default dict -}}
 {{- toYaml (mergeOverwrite (deepCopy .default) (deepCopy $own)) -}}

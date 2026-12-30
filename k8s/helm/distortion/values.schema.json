@@ -32,14 +32,14 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "gateway": {"type": "object"}, "keyholder": {"type": "object"}, "chat-relay": {"type": "object"},
-        "p2p": {"type": "object"}, "gifs": {"type": "object"}, "livekit": {"type": "object"}, "buffer": {"type": "object"}
+        "p2p": {"type": "object"}, "external-integrations": {"type": "object"}, "livekit": {"type": "object"}, "buffer": {"type": "object"}
       }
     },
     "images": {
       "type": "object", "additionalProperties": false,
       "properties": {
         "gateway": {"type": "string", "minLength": 1}, "p2p": {"type": "string", "minLength": 1},
-        "gifs": {"type": "string", "minLength": 1}, "buffer": {"type": "string", "minLength": 1},
+        "externalIntegrations": {"type": "string", "minLength": 1}, "buffer": {"type": "string", "minLength": 1},
         "chatRelay": {"type": "string", "minLength": 1}, "livekit": {"type": "string", "minLength": 1}
       }
     }

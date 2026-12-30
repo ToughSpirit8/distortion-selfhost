@@ -49,13 +49,13 @@ trustedProxies: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10]
 extraEnv: {}
 
 # Per container, over the chart's defaults: {livekit: {limits: {cpu: "4"}}}. Containers: gateway, keyholder,
-# chat-relay, p2p, gifs, livekit, buffer.
+# chat-relay, p2p, external-integrations, livekit, buffer.
 resources: {}
 
 images:
   gateway: docker.io/toughspirit/distortion-gateway:56e8db93@sha256:ce7fd123a557c2e6551b4d3b79a706cce39f66681667f1d0a5b9e30239044dff
   p2p: docker.io/toughspirit/distortion-p2p:17711382@sha256:296e79ef30774c0dab56448dbbc3a6cd967dc7ae4696003b9fd1e32ce39bb3e1
-  gifs: docker.io/toughspirit/distortion-gifs:8b253504@sha256:2c3a078eabe168ed1d497c5b27f94a76b8398bd1da10ece0a316872eab3f58fc
+  externalIntegrations: docker.io/toughspirit/distortion-external-integrations:0.9.85478@sha256:4ad89b201d18a540dc5c1cb390660145b875d4bee76c802008ea40d3a8803066
   buffer: docker.io/toughspirit/distortion-buffer:4c850cf6@sha256:6d2c16c6148727469ffcaef4cd212885e226ef5259d4af24db075f03956002d4
   chatRelay: docker.io/evoluhq/relay:4.2.14@sha256:5c3659fca1232110c0082f35ee68209f320f6b43435b01693e63fb1c52ef5dc3
   livekit: docker.io/livekit/livekit-server:v1.13.5@sha256:3497163e15c48fef6e7830c78716f9e9d5edc28abf7aa90b61c86e93bbc306b1

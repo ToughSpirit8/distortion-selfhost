@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Moves the chart's own images (gateway, p2p, gifs, buffer) to the builds Docker Hub's :main tags point at now.
+# Moves the chart's own images (gateway, p2p, external-integrations, buffer) to the builds Docker Hub's :main tags point at now.
 # Prints what changed and raises the chart's version. Needs git, curl and jq. The chat relay and LiveKit are changed by hand, with install.sh.
 set -Eeuo pipefail
 values=$(dirname -- "$0")/distortion/values.yaml
-for part in gateway p2p gifs buffer; do
+for part in gateway p2p externalIntegrations buffer; do
   repo=toughspirit/distortion-$part
+  [[ $part != externalIntegrations ]] || repo=toughspirit/distortion-external-integrations
   tags=$(curl -fsS --retry 3 "https://hub.docker.com/v2/repositories/$repo/tags?page_size=100")
   digest=$(jq -r '.results[] | select(.name == "main") | .digest' <<<"$tags")
   # The numbered version (0.9.84578); builds from before there were any have only the commit.
