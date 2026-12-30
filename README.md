@@ -102,7 +102,7 @@ The script offers three ways to get them:
   - **DNS at Cloudflare:** the script notices and offers to create the records itself. Paste an API token made with the "Edit zone DNS" template.
   - **Cloudflare's proxy:** it has to be off ("DNS only", grey cloud), because voice can't pass through it. The script tells you when a name still goes through the proxy.
 - **sslip.io**: free names made from your IP, with nothing to set up. Good for trying Distortion out. Because the names are shared, certificates can hit Let's Encrypt's weekly limits.
-- **DuckDNS**: a free `yourname.duckdns.org`. You need a duckdns.org account and its token. The script sets the IP for you and uses `gateway.yourname.duckdns.org` and so on.
+- **DuckDNS**: a free `yourname.duckdns.org`. Sign in at duckdns.org, add a name in the "domains" list there, and give the installer that name (not your email) and the token shown on the same page. The script sets the IP for you and uses `gateway.yourname.duckdns.org` and so on.
 
 If a name points somewhere else, the script tells you which address it found and what to change it to.
 

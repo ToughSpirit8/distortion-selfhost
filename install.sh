@@ -26,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-30.1"
+SCRIPT_VERSION="2026-12-30.2"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -96,12 +96,12 @@ open_tty() {
   if { exec 3</dev/tty; } 2>/dev/null; then HAVE_TTY=1; else exec 3</dev/null; fi
 }
 
-# read_line "Question" "pre-filled text" -> REPLY: one line from the terminal with line editing (arrows, Home/End,
-# Ctrl-A/E, history) and the default already typed in, ready to change or accept with Enter.
+# read_line "Question" -> REPLY: one line from the terminal with line editing (arrows, Home/End, Ctrl-A/E). The line
+# starts empty: a default is shown in the question and taken on Enter, never typed in for the person to erase.
 read_line() {
   local ans
   # \001 … \002 tell readline that the colour codes take no room on screen, so long answers wrap correctly.
-  IFS= read -e -r -i "${2-}" -p $'\001'"$B"$'\002'"  $1: "$'\001'"$R"$'\002' ans <&3 || die "No input."
+  IFS= read -e -r -p $'\001'"$B"$'\002'"  $1: "$'\001'"$R"$'\002' ans <&3 || die "No input."
   REPLY=$ans
 }
 
@@ -112,7 +112,7 @@ ask() {
     [[ -n $def ]] || die "No terminal to ask \"$prompt\". Run it in a terminal, or give the answer as an environment variable (see README)."
     REPLY=$def; say "  $prompt: $def"; return
   fi
-  read_line "$prompt" "$def"
+  read_line "$prompt${def:+ (default: $def)}"
   REPLY=${REPLY:-$def}
 }
 
@@ -129,7 +129,8 @@ ask_secret() {
   REPLY=${ans:-$def}
 }
 
-# ask_opt "Question" "default" [secret] -> REPLY, which may stay empty (Enter skips; unattended: the default)
+# ask_opt "Question" "default" [secret] -> REPLY, which may stay empty (Enter takes the default, or skips
+# where there is none; "-" answers nothing where there is one; unattended: the default)
 ask_opt() {
   local prompt=$1 def=${2-} secret=${3:-0} ans
   if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then
@@ -142,7 +143,8 @@ ask_opt() {
     IFS= read -rs ans <&3 || die "No input."; printf '\n' >&2
     REPLY=${ans:-$def}
   else
-    read_line "$prompt" "$def"
+    read_line "$prompt${def:+ (default: $def; - for none)}"
+    if [[ $REPLY == - ]]; then REPLY=""; else REPLY=${REPLY:-$def}; fi
   fi
 }
 
@@ -162,7 +164,7 @@ confirm() {
   if [[ $def == y ]]; then hint="Y/n"; else hint="y/N"; fi
   if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then [[ $def == y ]]; return; fi
   while :; do
-    read_line "$1 [$hint]" ""
+    read_line "$1 [$hint]"
     ans=${REPLY:-$def}
     case ${ans,,} in y|yes) return 0 ;; n|no) return 1 ;; esac
   done
@@ -777,12 +779,25 @@ wait_dns() {
       sleep 10; continue
     fi
     say "  After you change a record, resolvers can keep the old answer for up to 5 minutes."
-    read_line "Press Enter to check again, or type 'skip' to continue anyway" ""
+    read_line "Press Enter to check again, or type 'skip' to continue anyway"
     if [[ ${REPLY,,} == skip ]]; then
       warn "Continuing without working DNS: HTTPS certificates will fail until the names point here."
       return
     fi
   done
+}
+
+# duckdns_name answer -> the bare name, from "name", "name.duckdns.org" or a pasted address; 1 when it is none
+duckdns_name() {
+  local n=${1,,}
+  n=${n//[[:space:]]/}; n=${n#http://}; n=${n#https://}; n=${n%/}; n=${n%.duckdns.org}
+  [[ $n =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
+  printf '%s' "$n"
+}
+# duckdns_no message: in a terminal the question is asked again; unattended, the install stops.
+duckdns_no() {
+  if [[ $ASSUME_YES == 1 || $HAVE_TTY == 0 ]]; then die "$1"; fi
+  warn "$1"
 }
 
 choose_domains() {
@@ -821,13 +836,24 @@ choose_domains() {
       warn "Fine to try Distortion; use your own domain for a server people rely on."
       ;;
     3)
-      ask "Your DuckDNS name, without .duckdns.org" "${DUCKDNS_NAME:-}"
-      sub=${REPLY,,}; sub=${sub%.duckdns.org}
-      [[ $sub =~ ^[a-z0-9-]+$ ]] || die "'$sub' is not a DuckDNS name."
-      ask_secret "Your DuckDNS token (shown on duckdns.org after you sign in)" "${DUCKDNS_TOKEN:-}"
-      token=$REPLY
-      answer=$(curl -fsS --max-time 10 "https://www.duckdns.org/update?domains=$sub&token=$token&ip=$NODE_PUBLIC_IP" || true)
-      [[ $answer == OK ]] || die "DuckDNS refused the update (answer: '${answer:-none}'). Check the name and the token."
+      say "  Sign in at https://www.duckdns.org. Your names are in the \"domains\" list there: add one if it is empty."
+      say "  Enter that name here, not the email you sign in with. The token is at the top of the same page."
+      while :; do
+        ask "Your DuckDNS name (e.g. myserver for myserver.duckdns.org)" "${DUCKDNS_NAME:-}"
+        if ! sub=$(duckdns_name "$REPLY"); then
+          duckdns_no "'$REPLY' is not a DuckDNS name: it is one from the \"domains\" list on duckdns.org, not your email."
+          continue
+        fi
+        ask_secret "Your DuckDNS token (not shown while you type or paste)" "${DUCKDNS_TOKEN:-}"
+        token=${REPLY//[[:space:]]/}
+        if [[ ! $token =~ ^[A-Za-z0-9-]+$ ]]; then duckdns_no "That is not a DuckDNS token."; continue; fi
+        answer=$(curl -fsS --max-time 10 "https://www.duckdns.org/update?domains=$sub&token=$token&ip=$NODE_PUBLIC_IP" || true)
+        case $answer in
+          OK) break ;;
+          KO) duckdns_no "DuckDNS refused: $sub is not in this account's \"domains\" list, or the token is wrong." ;;
+          *) duckdns_no "DuckDNS did not answer. Try again in a moment." ;;
+        esac
+      done
       ok "$sub.duckdns.org now points at $NODE_PUBLIC_IP (the token is not saved; run this again if your IP changes)"
       base="$sub.duckdns.org"
       ;;
