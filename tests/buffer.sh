@@ -410,7 +410,7 @@ comp_enabled buffer || fail "comp_enabled with the setting and a pin"
 [[ $(compose_profiles) == tls,buffer ]] || fail "profiles for tls + buffer: $(compose_profiles)"
 [[ $(DISTORTION_TLS=external compose_profiles) == buffer ]] || fail "profiles for an own proxy + buffer"
 [[ $(DISTORTION_BUFFER=off compose_profiles) == tls ]] || fail "profiles with the buffer off"
-[[ $(DISTORTION_BUFFER=off DISTORTION_TLS=external DS_ALL_PROFILES=1 compose_profiles) == gifs,tls,buffer ]] || fail "uninstall takes every profile down"
+[[ $(DISTORTION_BUFFER=off DISTORTION_TLS=external DS_ALL_PROFILES=1 compose_profiles) == external-integrations,tls,buffer ]] || fail "uninstall takes every profile down"
 [[ $(required_components | tr '\n' ' ') == "gateway chat-relay p2p livekit caddy " ]] || fail "the buffer counts for the server's health"
 [[ $(enabled_components | tr '\n' ' ') == *buffer* ]] || fail "the buffer is not listed as enabled"
 echo 'PASS: the profile list is tls,buffer, and the buffer never counts for the server'"'"'s health'

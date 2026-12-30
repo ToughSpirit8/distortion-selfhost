@@ -13,7 +13,7 @@
 #   distortion traffic status | set | off  the traffic limits of a month and a day (optional)
 #
 # How updates work: every component is an image on Docker Hub, followed by its tag:
-#   docker.io/toughspirit/distortion-{gateway,p2p,gifs,buffer}:main   (DS_TAG=develop for test servers); the chat key
+#   docker.io/toughspirit/distortion-{gateway,p2p,external-integrations,buffer}:main   (DS_TAG=develop for test servers); the chat key
 #   holder runs the gateway's image (command keyholder) and enrols itself once the owner has registered; the buffer
 #   (buffered streaming) is optional and runs only where the owner turned it on
 #   evoluhq/relay, livekit/livekit-server, livekit/caddyl4 at the fixed versions production runs
@@ -26,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-30.2"
+SCRIPT_VERSION="2026-12-30.3"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -38,12 +38,13 @@ DS_TAG="${DS_TAG:-main}"
 # (BitTorrent between servers; only what the release key signed is taken or served).
 SWARM_PORT=6881
 # Images to pin. The chat key holder runs the gateway's image (command keyholder), so it updates with the gateway.
-COMPONENTS=(gateway chat-relay p2p gifs livekit caddy buffer)
+# external-integrations was called gifs until 2026-12-30 (image distortion-gifs): see load_pins and comp_ref.
+COMPONENTS=(gateway chat-relay p2p external-integrations livekit caddy buffer)
 # Parts a server works without. One that cannot be found, downloaded or started warns and stays off: it never stops
 # an install, an update or a rollback, and it does not count for the server's health.
-OPTIONAL=(buffer gifs)
+OPTIONAL=(buffer external-integrations)
 # Containers that write data: stopped for a cold copy of it.
-WRITERS=(gateway chat-relay p2p gifs keyholder)
+WRITERS=(gateway chat-relay p2p external-integrations keyholder)
 
 ASSUME_YES=0
 HAVE_TTY=0
@@ -217,7 +218,10 @@ load_env() { load_kv "$DS_DIR/.env"; }
 load_pins() {
   local c
   for c in "${COMPONENTS[@]}"; do printf -v "PIN_$(comp_var "$c")" '%s' ""; done
+  # The name of external-integrations before 2026-12-30: a file written by an older script, or a copy of one.
+  PIN_GIFS=""
   load_kv "$DS_DIR/state/images.env" || true
+  PIN_EXTERNAL_INTEGRATIONS=${PIN_EXTERNAL_INTEGRATIONS:-$PIN_GIFS}
 }
 installed() { [[ -f $DS_DIR/.env && -f $DS_DIR/state/images.env && -f $DS_DIR/compose.yml ]]; }
 
@@ -249,7 +253,16 @@ comp_default() {
     *) printf '%s' "$DS_IMAGE_BASE/distortion-$1:$DS_TAG" ;;
   esac
 }
-comp_ref() { local v; v="DISTORTION_IMAGE_$(comp_var "$1")"; printf '%s' "${!v:-$(comp_default "$1")}"; }
+# An older script wrote DISTORTION_IMAGE_GIFS into every .env: our own image there is read under its new name (the old
+# one gets no more updates), another image is kept.
+comp_ref() {
+  local v
+  v="DISTORTION_IMAGE_$(comp_var "$1")"; v=${!v:-}
+  if [[ -z $v && $1 == external-integrations ]]; then
+    v=${DISTORTION_IMAGE_GIFS:-}; v=${v/distortion-gifs:/distortion-external-integrations:}
+  fi
+  printf '%s' "${v:-$(comp_default "$1")}"
+}
 comp_pin() { local v; v="PIN_$(comp_var "$1")"; printf '%s' "${!v:-}"; }
 comp_optional() { [[ " ${OPTIONAL[*]} " == *" $1 "* ]]; }
 # comp_wanted: the settings ask for it. comp_enabled: it can also run; an optional part needs its image pin for that.
@@ -279,7 +292,7 @@ comp_profile() {
   case $1 in
     caddy) printf 'tls' ;;
     buffer) printf 'buffer' ;;
-    gifs) printf 'gifs' ;;
+    external-integrations) printf 'external-integrations' ;;
   esac
 }
 wanted_components() { local c; for c in "${COMPONENTS[@]}"; do if comp_wanted "$c"; then printf '%s\n' "$c"; fi; done; }
@@ -372,7 +385,16 @@ dc() {
 # Starting is done in two steps, so that an optional part can never stop the parts every server runs.
 # required_up [options]: `docker compose up -d` with the optional parts' profiles off. An optional part that runs is
 # left as it is.
-required_up() { DS_SKIP_OPTIONAL=1 dc up -d "$@"; }
+required_up() { retire_gifs; DS_SKIP_OPTIONAL=1 dc up -d "$@"; }
+# retire_gifs: a compose.yml that an older script wrote still has the part external-integrations under its name before
+# 2026-12-30, gifs. That container is stopped and removed (its files are in data/gateway/gifs and stay) and the
+# configuration is written again, so that commands by the new name find it and two never write the same files.
+retire_gifs() {
+  grep -qx '    container_name: distortion-gifs' "$DS_DIR/compose.yml" 2>/dev/null || return 0
+  docker stop -t 30 distortion-gifs >/dev/null 2>&1 || true
+  docker rm -f distortion-gifs >/dev/null 2>&1 || true
+  render_all
+}
 # optional_up: each optional part that can run is created and started on its own. 1 when one could not be, with
 # their names in OPTIONAL_FAILED; nothing else is changed. A part that fails is tried once more after 5 s: one busy
 # moment of Docker must not turn it off until the next update.
@@ -533,6 +555,7 @@ restore_snapshot() {
 
 stop_writers() {
   local list
+  retire_gifs
   mapfile -t list < <(enabled_writers)
   dc stop "${list[@]}" >/dev/null 2>&1 || true
 }
@@ -1242,7 +1265,7 @@ summary() {
   say "  Server    $NODE_PUBLIC_IP on $RTC_INTERFACE$nat"
   say "  HTTPS     $https"
   say "  Updates   $updates"
-  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p,gifs,buffer}:$DS_TAG"
+  say "  Images    $DS_IMAGE_BASE/distortion-{gateway,p2p,external-integrations,buffer}:$DS_TAG"
   say "  Files     $DS_DIR"
   confirm "Install now?" y || die "Cancelled. Nothing was installed; $DS_DIR/.env is kept for next time."
 }
@@ -1525,14 +1548,14 @@ render_compose() {
   # Buffered streaming: the gateway is pointed at the buffer, and joins its network, only while the buffer can run
   # (turned on and its image pinned). It never waits for it: with the buffer down it answers 503 for buffered streams.
   local buffer_env="" buffer_net="" buffer_service=""
-  # GIFs and stickers: the gateway is pointed at the gifs service, and joins its network, only while that service
-  # can run (its image is pinned). It was part of the gateway until 2026-12-26: a gateway image from before that
-  # ignores the line and serves GIFs itself, from the same folder. A newer gateway without the service shows no
-  # GIFs and works otherwise.
+  # GIFs, stickers and sounds from links: the gateway is pointed at the external-integrations service, and joins its
+  # network (`gifs`), only while that service can run (its image is pinned). It was part of the gateway until
+  # 2026-12-26: a gateway image from before that ignores the line and serves GIFs itself, from the same folder. A newer
+  # gateway without the service shows no GIFs and works otherwise.
   local gifs_env="" gifs_net="" gifs_service
   gifs_service=$(gifs_service_yaml)
-  if comp_enabled gifs; then
-    gifs_env="      Gifs__ServiceUrl: http://gifs:8098
+  if comp_enabled external-integrations; then
+    gifs_env="      Gifs__ServiceUrl: http://external-integrations:8098
 "
     gifs_net=", gifs"
   fi
@@ -1743,7 +1766,7 @@ networks:
   # Gateway <-> key holder only.
   keyholder:
     internal: true
-  # Gateway <-> gifs only: the service believes whoever reaches it.
+  # Gateway <-> external-integrations only: the service believes whoever reaches it.
   gifs:
     internal: true
   # Gateway <-> buffer only (made only while the buffer runs).
@@ -1754,15 +1777,17 @@ EOF
   mv "$DS_DIR/compose.yml.new" "$DS_DIR/compose.yml"
 }
 
-# The gifs service: GIFs and stickers (the providers, each person's library and the shared files). Only the gateway
+# The external-integrations service: GIFs and stickers (the providers, each person's library and the shared files) and
+# the download services for sounds from links. It was called gifs until 2026-12-30. Only the gateway
 # reaches it (the `gifs` network); it reaches the GIF providers through `default`. Its folder is the one the
 # gateway kept GIFs in, so nothing is moved and the snapshots of data/gateway keep covering it; same user (1654).
 gifs_service_yaml() {
   cat <<EOF
-  gifs:
-    image: \${PIN_GIFS:-none}
-    profiles: [gifs]
-    container_name: distortion-gifs
+  external-integrations:
+    # PIN_GIFS: images.env as an older script left it, until the next update writes it again.
+    image: \${PIN_EXTERNAL_INTEGRATIONS:-\${PIN_GIFS:-none}}
+    profiles: [external-integrations]
+    container_name: distortion-external-integrations
     restart: unless-stopped
     environment:
       Gifs__GifsDir: /data
@@ -1789,7 +1814,8 @@ prepare_dirs() {
   done
   # The gateway and the key holder run as uid 1654: claims/ is the one folder they share.
   chown 1654:1654 "$DS_DIR/data/gateway" "$DS_DIR/secrets" "$DS_DIR/claims" "$DS_DIR/data/keyholder"
-  # The gifs service runs as the gateway's user, on the folder the gateway kept GIFs in (it may hold files already).
+  # The external-integrations service runs as the gateway's user, on the folder the gateway kept GIFs in (it
+  # may hold files already).
   chown 1654:1654 "$DS_DIR/data/gateway/gifs"
   chown 1000:1000 "$DS_DIR/data/relay"
   chown 10001:10001 "$DS_DIR/data/p2p"
@@ -3546,8 +3572,8 @@ cmd_status() {
   while IFS= read -r c; do
     pin=$(comp_pin "$c")
     pin=${pin##*sha256:}
-    if container_ok "distortion-$c"; then ok "$(printf '%-11s' "$c") ${pin:0:12}"
-    else warn "$(printf '%-11s' "$c") not healthy  ${pin:0:12}"; fi
+    if container_ok "distortion-$c"; then ok "$(printf '%-21s' "$c") ${pin:0:12}"
+    else warn "$(printf '%-21s' "$c") not healthy  ${pin:0:12}"; fi
   done < <(enabled_components)
   if [[ $(docker inspect -f '{{.State.Health.Status}}' distortion-keyholder 2>/dev/null) == healthy ]]; then
     ok "$(printf '%-11s' keyholder) $(keyholder_state)"

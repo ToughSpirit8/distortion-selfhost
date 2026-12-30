@@ -21,7 +21,7 @@ DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
 PROJECT_LABEL="com.docker.compose.project=distortion"
 # The container names install.sh gives (distortion-<name>).
-OWN_CONTAINERS=(gateway keyholder chat-relay p2p gifs livekit caddy buffer)
+OWN_CONTAINERS=(gateway keyholder chat-relay p2p external-integrations gifs livekit caddy buffer)
 ASSUME_YES=0
 
 if [[ -t 2 ]]; then
