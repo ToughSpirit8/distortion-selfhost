@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034 # settings the loaded script reads
 # The configuration the script writes: LiveKit's and Caddy's files and their sums in compose.yml, by which a part is
-# started again when its file is another one and left alone when it is not; and the images it names, with what an older
-# script left of them in .env.
+# started again when its file is another one and left alone when it is not; the images it names, with what an older
+# script left of them in .env; and a configuration that a call put off.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/configuration.sh
 set -Eeuo pipefail
@@ -120,3 +120,19 @@ EXTERNAL_INTEGRATIONS=docker.io/toughspirit/distortion-external-integrations:mai
 CADDY=registry.example.org/caddy:2
 BUFFER=docker.io/toughspirit/distortion-buffer:main" ]] || fail "a new .env names these images: $(grep '^DISTORTION_IMAGE_' "$DS_DIR/.env")"
 echo 'PASS: a new .env names our own images and what the owner chose, not the three the script names'
+
+# ---- a configuration that a call put off
+# Stand-ins: the call, and what reaches Docker, the firewall and systemd.
+call=1 started=0
+livekit_busy() { [[ $call == 1 ]]; }
+stack_up() { started=$((started + 1)); }
+for f in prepare_dirs open_swarm_port install_timer; do eval "$f() { :; }"; done
+apply_script_changes nightly 2>/dev/null
+[[ $started == 0 ]] || fail "a configuration was started during a call"
+call=0
+render_all
+apply_script_changes nightly
+[[ $started == 1 ]] || fail "a configuration that a call put off is not started once its files are written"
+apply_script_changes nightly
+[[ $started == 1 ]] || fail "the same configuration was started again"
+echo 'PASS: a configuration that a call put off is started by the next run, also when its files are written already, and only once'

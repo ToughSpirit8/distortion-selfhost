@@ -3511,6 +3511,7 @@ cmd_apply() {
   open_swarm_port || true
   stack_up --remove-orphans
   install_timer
+  configuration_done
   if wait_healthy 300; then ok "All services healthy"; else warn "Not ready: $(unhealthy_list)"; fi
 }
 
@@ -3552,9 +3553,9 @@ refresh_script() {
 
 # apply_script_changes manual|nightly: after refresh_script, the new script's configuration (compose file, timer) is
 # written and what changed is restarted, as `distortion apply` does. A run that a call put off is made up for by the
-# next one: compose.yml still says which script wrote it. The caller holds the lock.
+# next one: state/script still names the script before. The caller holds the lock.
 apply_script_changes() {
-  if [[ ${DS_REEXEC:-0} != 1 && $(head -n 1 "$DS_DIR/compose.yml") == "# Written by distortion $SCRIPT_VERSION;"* ]]; then return 0; fi
+  if [[ ${DS_REEXEC:-0} != 1 && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$SCRIPT_VERSION" ]]; then return 0; fi
   if put_off "$1"; then return 0; fi
   rewrite_configuration
 }
@@ -3566,8 +3567,12 @@ rewrite_configuration() {
   open_swarm_port || true
   stack_up --remove-orphans >/dev/null
   install_timer >/dev/null 2>&1 || true
+  configuration_done
   history_log "configuration rewritten by script $SCRIPT_VERSION"
 }
+# configuration_done: everything this script's configuration consists of is written and started. The files alone do
+# not say so: the address watch writes them too, and starts LiveKit only.
+configuration_done() { printf '%s\n' "$SCRIPT_VERSION" >"$DS_DIR/state/script"; }
 
 # mirror_fetch: ask the p2p service to look for new desktop clients now (it also does every five minutes) and print
 # a one-line summary of what it holds. Fails on a p2p image older than this command.
@@ -3923,6 +3928,7 @@ cmd_install() {
   history_log "installed"
   install_self
   install_timer
+  configuration_done
   # Only now: with everything up the memory that is left is measured, and with the command and the nightly run in
   # place an offer that is broken off (Ctrl-C during the disk's write test) leaves a server that is whole.
   buffer_offer_safe
