@@ -3485,14 +3485,16 @@ cmd_backup() {
 cmd_rollback() {
   require_installed
   lock_or_die
-  if [[ $NOW == 0 ]] && livekit_busy; then die "A call is live, and going back restarts the server. Use --now to do it anyway."; fi
+  local snap refusal="A call is live, and going back restarts the server. Use --now to do it anyway."
+  if [[ $NOW == 0 ]] && livekit_busy; then die "$refusal"; fi
   [[ -f $DS_DIR/state/images.prev.env ]] || die "There is no earlier version to go back to."
-  local snap
   snap=$(find "$DS_DIR/snapshots" -maxdepth 1 -name 'pre-update-*.tar' -printf '%T@ %f\n' 2>/dev/null | sort -rn | cut -d' ' -f2- | head -n1)
   [[ -n $snap ]] || die "There is no copy of the data from before the last update."
   step "Go back to the version before the last update"
   say "  The data returns to $snap: anything written since that update is lost."
   confirm "Go back?" n || exit 0
+  # The question took time: a call that started since is not cut off either.
+  if [[ $NOW == 0 ]] && livekit_busy; then die "$refusal"; fi
   # The images being left are skipped by later updates until a newer one is published. Not an optional part's: it
   # is checked on its own after every update, and going back is not its fault.
   local c pin

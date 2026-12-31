@@ -3,7 +3,7 @@
 # The configuration the script writes: LiveKit's and Caddy's files and their sums in compose.yml, by which a part is
 # started again when its file is another one and left alone when it is not; the images it names, with what an older
 # script left of them in .env; a configuration that a call put off, and which script it is of; a call that begins
-# while an update runs.
+# while an update runs, or while `distortion rollback` asks.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/configuration.sh
 set -Eeuo pipefail
@@ -221,3 +221,21 @@ traffic_hold() { : >"$work/held"; }
 run_with nightly external-integrations - || fail "an update on standby ended with an error: $(cat "$work/said")"
 [[ -e $work/held ]] || fail "an optional part's update left running what standby stops"
 echo 'PASS: on standby, an update of an optional part alone leaves LiveKit stopped'
+
+# ---- a call that begins while `distortion rollback` waits for the answer to its question
+confirm() { call=1; }
+# go_back 0|1: the command on a server that has a version to go back to, 1 with --now
+go_back() {
+  mkdir -p "$DS_DIR/snapshots"
+  : >"$DS_DIR/snapshots/pre-update-1.tar"
+  cp "$DS_DIR/state/images.env" "$DS_DIR/state/images.prev.env"
+  rm -f "$DS_DIR"/state/{history.log,quarantine}
+  (call=0 NOW=$1 broken=-; cmd_rollback) 2>"$work/said"
+}
+if go_back 0; then fail "going back cut off a call that began during the question"; fi
+grep -q 'A call is live' "$work/said" || fail "going back ended otherwise than by the call: $(cat "$work/said")"
+[[ -e $DS_DIR/state/images.prev.env && ! -e $DS_DIR/state/quarantine && ! -e $DS_DIR/state/history.log ]] ||
+  fail "going back was refused, yet something was changed"
+go_back 1 || fail "--now did not go back: $(cat "$work/said")"
+[[ ! -e $DS_DIR/state/images.prev.env && -s $DS_DIR/state/quarantine ]] || fail "--now did not go back"
+echo 'PASS: going back looks for a call again after its question and changes nothing when there is one; --now goes back'
