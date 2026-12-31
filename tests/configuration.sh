@@ -130,9 +130,12 @@ for f in prepare_dirs open_swarm_port install_timer; do eval "$f() { :; }"; done
 apply_script_changes nightly 2>/dev/null
 [[ $started == 0 ]] || fail "a configuration was started during a call"
 call=0
+apply_script_changes nightly 2>/dev/null
+[[ $started == 0 ]] || fail "what a call put off was started later in the same run"
+PUT_OFF=0 # the next run
 render_all
-apply_script_changes nightly
+apply_script_changes nightly 2>/dev/null
 [[ $started == 1 ]] || fail "a configuration that a call put off is not started once its files are written"
-apply_script_changes nightly
+apply_script_changes nightly 2>/dev/null
 [[ $started == 1 ]] || fail "the same configuration was started again"
 echo 'PASS: a configuration that a call put off is started by the next run, also when its files are written already, and only once'

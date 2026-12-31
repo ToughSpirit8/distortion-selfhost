@@ -3226,15 +3226,21 @@ require_installed() {
 
 # put_off manual|nightly -> 0 when a live call puts an update off, because it restarts what changes; never with --now.
 # `distortion update` ends here and says how to go on. The nightly run, which has waited for the end of a call before,
-# goes on without the update and tries the next night.
+# goes on without the update and tries the next night: what is put off once stays put off for the whole run, so that
+# the configuration never starts without the images it came with.
+PUT_OFF=0
 put_off() {
+  if [[ $PUT_OFF == 1 ]]; then return 0; fi
   if [[ $NOW == 1 ]] || ! livekit_busy; then return 1; fi
   if [[ $1 != nightly ]]; then die "A call is live right now. Run 'distortion update --now' to update anyway (it drops the call)."; fi
+  PUT_OFF=1
   history_log "update postponed: a call is live"
   warn "A call is live; trying tomorrow."
 }
 
 # do_update mode: manual|nightly|check -> 0 up to date or updated, 1 failed (rolled back)
+# New images start together with this script's configuration, so what only the new LiveKit knows is never read by the
+# one before. The callers bring what is left of the configuration afterwards (apply_script_changes).
 do_update() {
   # changed: the parts every server runs; extra: the optional ones, which are handled on their own.
   local mode=$1 c target cur changed=() extra=() kept=() snap
@@ -3270,11 +3276,12 @@ do_update() {
   if ((${#changed[@]} + ${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
   # The download took time: a call that started since is not cut off either.
   if put_off "$mode"; then return 0; fi
+  prepare_dirs
 
   if ((${#changed[@]} == 0)); then
     # Only an optional part changed. It holds nothing to copy, and nothing else gets a new image: compose restarts
-    # that part alone (and the gateway, the first time, to point it at the part). The pins of the last full update
-    # stay as they are for 'distortion rollback'.
+    # that part alone (and the gateway, the first time, to point it at the part), and what this script configures
+    # differently. The pins of the last full update stay as they are for 'distortion rollback'.
     step "Updating"
     write_pins next
     load_pins
@@ -3415,8 +3422,8 @@ cmd_update() {
   require_installed
   refresh_script "${DS_ARGS[@]}"
   lock_or_die
-  apply_script_changes manual
   do_update manual || die "The update failed and the server went back to the previous version. See: distortion status"
+  apply_script_changes manual
   local mirror
   if mirror=$(mirror_fetch); then ok "Client mirror: asked its peers for new clients now ($mirror)"
   else warn "Client mirror: this p2p version cannot be asked to fetch now; it checks its peers every 5 minutes"; fi
@@ -3442,8 +3449,8 @@ cmd_nightly() {
     if livekit_busy && ! wait_idle 120; then
       history_log "update postponed: a call was live for 2 hours"
     else
-      apply_script_changes nightly
       do_update nightly || true
+      apply_script_changes nightly
     fi
     mirror_fetch >/dev/null || true
   fi
@@ -3557,7 +3564,9 @@ refresh_script() {
 apply_script_changes() {
   if [[ ${DS_REEXEC:-0} != 1 && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$SCRIPT_VERSION" ]]; then return 0; fi
   if put_off "$1"; then return 0; fi
+  step "Bringing this server up to script $SCRIPT_VERSION"
   rewrite_configuration
+  ok "Configuration written; what changed was restarted"
 }
 # rewrite_configuration: this script's configuration over the one an earlier script wrote. An optional part that
 # does not start with it is dropped, with a warning; it never stops the command.

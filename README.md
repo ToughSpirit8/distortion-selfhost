@@ -138,7 +138,7 @@ Each night at the time you chose, the server:
 1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night. The same holds for a call that starts later in the run: nothing is restarted while it lasts.
 2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
 3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs), p2p and the buffer (where buffered streaming is on) follow their `:main` tag. The script itself names the chat relay, LiveKit and Caddy by version and digest, so they move with the script.
-4. **If a part has a new image:** it downloads it first, copies the data again, restarts, and checks every service.
+4. **If a part has a new image:** it downloads it first, copies the data again, starts it together with the script's configuration for it, and checks every service.
 5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
 
 The server runs every image pinned by its digest, so nothing changes between updates. You can see the pins with `distortion status`.
