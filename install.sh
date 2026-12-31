@@ -35,6 +35,12 @@ DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
 DS_IMAGE_BASE="${DS_IMAGE_BASE:-docker.io/toughspirit}"
 DS_TAG="${DS_TAG:-main}"
+# file_sum file -> its SHA-256
+file_sum() { sha256sum <"$1" | cut -d' ' -f1; }
+# The file this script was read from, empty under curl|bash, and its sum. The sum is taken at the start: a newer script
+# may take the file's place while this one still runs.
+SCRIPT_FILE=${BASH_SOURCE[0]:-} SCRIPT_SUM=""
+if [[ -f $SCRIPT_FILE ]]; then SCRIPT_SUM=$(file_sum "$SCRIPT_FILE"); else SCRIPT_FILE=""; fi
 # The release swarm: the TCP port where other Distortion servers connect to fetch and give a new desktop client
 # (BitTorrent between servers; only what the release key signed is taken or served).
 SWARM_PORT=6881
@@ -1442,7 +1448,7 @@ write_config() {
 # config_sum livekit|caddy -> the SHA-256 of its file. LiveKit and Caddy read their file only when they start, so the
 # sum stands in a label of the service in compose.yml: `docker compose up` starts the part again when its file is
 # another one, and leaves it alone when it is not.
-config_sum() { sha256sum <"$DS_DIR/config/$1.yaml" | cut -d' ' -f1; }
+config_sum() { file_sum "$DS_DIR/config/$1.yaml"; }
 
 render_livekit() {
   local key=${LIVEKIT_KEYS%%:*} ice_lite=true
@@ -3063,15 +3069,16 @@ cmd_traffic() { # status|set|off|tick
 }
 
 install_self() {
-  local src=${BASH_SOURCE[0]:-} tmp
-  if [[ -n $src && -f $src ]]; then
-    if [[ $(readlink -f "$src") != "$DS_BIN" ]]; then install -m 0755 "$src" "$DS_BIN"; fi
+  local tmp
+  if [[ -n $SCRIPT_FILE ]]; then
+    if [[ $(readlink -f "$SCRIPT_FILE") != "$DS_BIN" ]]; then install -m 0755 "$SCRIPT_FILE" "$DS_BIN"; fi
   else
     # Run through curl|bash: the script is not on disk, so fetch the same file.
     tmp=$(mktemp)
     curl -fsSL "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; die "Could not download $SCRIPT_URL"; }
     bash -n "$tmp" || { rm -f "$tmp"; die "The downloaded script is damaged."; }
     install -m 0755 "$tmp" "$DS_BIN"
+    SCRIPT_SUM=$(file_sum "$tmp")
     rm -f "$tmp"
   fi
   ok "Command installed: distortion"
@@ -3562,7 +3569,7 @@ refresh_script() {
 # written and what changed is restarted, as `distortion apply` does. A run that a call put off is made up for by the
 # next one: state/script still names the script before. The caller holds the lock.
 apply_script_changes() {
-  if [[ ${DS_REEXEC:-0} != 1 && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$SCRIPT_VERSION" ]]; then return 0; fi
+  if [[ ${DS_REEXEC:-0} != 1 && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$(script_id)" ]]; then return 0; fi
   if put_off "$1"; then return 0; fi
   step "Bringing this server up to script $SCRIPT_VERSION"
   rewrite_configuration
@@ -3579,9 +3586,12 @@ rewrite_configuration() {
   configuration_done
   history_log "configuration rewritten by script $SCRIPT_VERSION"
 }
+# script_id -> the script that runs, as state/script names it: its number and the sum of its file. The number is raised
+# by hand, so another script can have the same one.
+script_id() { printf '%s %s\n' "$SCRIPT_VERSION" "$SCRIPT_SUM"; }
 # configuration_done: everything this script's configuration consists of is written and started. The files alone do
 # not say so: the address watch writes them too, and starts LiveKit only.
-configuration_done() { printf '%s\n' "$SCRIPT_VERSION" >"$DS_DIR/state/script"; }
+configuration_done() { script_id >"$DS_DIR/state/script"; }
 
 # mirror_fetch: ask the p2p service to look for new desktop clients now (it also does every five minutes) and print
 # a one-line summary of what it holds. Fails on a p2p image older than this command.

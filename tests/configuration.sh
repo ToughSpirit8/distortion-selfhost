@@ -2,7 +2,7 @@
 # shellcheck disable=SC2034 # settings the loaded script reads
 # The configuration the script writes: LiveKit's and Caddy's files and their sums in compose.yml, by which a part is
 # started again when its file is another one and left alone when it is not; the images it names, with what an older
-# script left of them in .env; and a configuration that a call put off.
+# script left of them in .env; a configuration that a call put off, and which script it is of.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/configuration.sh
 set -Eeuo pipefail
@@ -139,3 +139,40 @@ apply_script_changes nightly 2>/dev/null
 apply_script_changes nightly 2>/dev/null
 [[ $started == 1 ]] || fail "the same configuration was started again"
 echo 'PASS: a configuration that a call put off is started by the next run, also when its files are written already, and only once'
+
+# ---- which script a configuration is of: another one can have the same number
+# script_with line: a script of its own with this number: the installer, stand-ins for the server and the line. It ends
+# as a nightly run does, during a call with CALL=1.
+cat >"$work/stand-ins" <<'END'
+livekit_busy() { [[ $CALL == 1 ]]; }
+stack_up() { echo up >>"$DS_DIR/started"; }
+for f in render_all prepare_dirs open_swarm_port install_timer; do eval "$f() { :; }"; done
+END
+script_with() { sed '$d' "$repo/install.sh"; cat "$work/stand-ins"; printf '%s\n' "$1" 'apply_script_changes nightly'; }
+run() { script_with "$1" >"$work/script.sh"; bash "$work/script.sh" 2>/dev/null; }
+starts() { local n; n=$(grep -c . "$DS_DIR/started" || true); [[ $n == "$1" ]] || fail "$2 (started $n times, not $1)"; }
+export DS_DIR CALL=0
+rm "$DS_DIR/state/script"
+run '# one'; run '# one'
+starts 1 "the configuration of the same script was started twice"
+CALL=1 run '# another'
+starts 1 "a configuration was started during a call"
+run '# another'
+starts 2 "a script that a call put off is taken for the one before, which has the same number"
+# shellcheck disable=SC2016 # expanded by the script that runs
+{
+  # A newer script takes the file's place while one runs: the one that ran is the one that is noted.
+  replaced='stack_up() { echo up >>"$DS_DIR/started"; echo "# newer" >"$0.new"; mv "$0.new" "$0"; }'
+  run "$replaced"; run "$replaced"
+  starts 3 "a script that was replaced while it ran is not the one that is noted"
+  # Under curl|bash the script has no file (a file called main, as bash calls it then, is not the script): the command is
+  # fetched, and it is what is noted.
+  script_with '# fetched' >"$work/fetched"
+  mkdir "$work/folder"; echo 'echo another program' >"$work/folder/main"
+  { sed '$d' "$repo/install.sh"; cat "$work/stand-ins"; printf '%s\n' 'curl() { cp "$FETCHED" "${@: -1}"; }' install_self rewrite_configuration; } |
+    (cd "$work/folder"; FETCHED="$work/fetched" bash) 2>/dev/null
+}
+cmp "$work/fetched" /usr/local/bin/distortion || fail "under curl|bash another file became the command"
+/usr/local/bin/distortion 2>/dev/null
+starts 4 "the script that a server was installed with is not the one that is noted"
+echo 'PASS: a script is told from another one with the same number, also when it was replaced while it ran or came through curl|bash'
