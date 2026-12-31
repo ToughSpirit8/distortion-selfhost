@@ -1464,6 +1464,10 @@ rtc:
     allow_pause: true
   allow_tcp_fallback: true
   use_ice_lite: $ice_lite
+  # To send a packet again that a listener lost, LiveKit keeps the last second of each track, up to these numbers of
+  # packets. A sharp screen share has some 1600 packets in a second; LiveKit's own limit for video is 500.
+  packet_buffer_size_video: 4000
+  packet_buffer_size_audio: 500
 logging:
   level: info
 turn:

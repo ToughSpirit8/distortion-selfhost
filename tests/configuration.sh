@@ -35,6 +35,12 @@ render_all
 diff -r "$work/first" "$DS_DIR" || fail "the same settings gave another configuration"
 echo 'PASS: LiveKit and Caddy carry the sums of their files; writing the same settings again changes nothing'
 
+buffers() { grep -E '^  packet_buffer_size_(video|audio): [0-9]+$' "$1"; }
+[[ $(buffers "$DS_DIR/config/livekit.yaml" | wc -l) == 2 &&
+  $(buffers "$DS_DIR/config/livekit.yaml") == "$(buffers "$repo/k8s/helm/distortion/files/setup.sh")" ]] ||
+  fail "the script and the Helm chart give LiveKit other packet buffers"
+echo 'PASS: LiveKit gets the same packet buffers from the script and from the Helm chart'
+
 NODE_PUBLIC_IP=192.0.2.11
 render_all
 [[ $(diff "$work/first/compose.yml" "$compose" | grep '^>') == ">       distortion.livekit-yaml: \"$(sum livekit)\"" ]] ||

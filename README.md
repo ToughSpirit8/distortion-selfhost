@@ -177,6 +177,7 @@ On Ubuntu 24.04 and 26.04 the installer also offers the **full server baseline**
 Also part of every install:
 - **Reserved memory for LiveKit.** It gets 200 MB reserved, so the system doesn't push it out of memory during a call.
 - **CPU priority for LiveKit.** It gets about 5× the CPU weight of the other containers, so media goes first when the server is busy.
+- **Lost packets are sent again.** LiveKit keeps the last second of each video, up to 4,000 packets, which is enough for a sharp screen share too. What a viewer's connection loses is sent once more from there.
 - **Capped logs.** Each container's logs and the system journal (200 MB) have size limits.
 - **No downloads during calls.** Updates only download while no call is live.
 
