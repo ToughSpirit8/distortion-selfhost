@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034 # settings the loaded script reads
 # The configuration the script writes: LiveKit's and Caddy's files and their sums in compose.yml, by which a part is
-# started again when its file is another one and left alone when it is not.
+# started again when its file is another one and left alone when it is not; and the images it names, with what an older
+# script left of them in .env.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/configuration.sh
 set -Eeuo pipefail
@@ -66,3 +67,50 @@ rm "$DS_DIR/config/livekit.yaml"
 if render_compose 2>/dev/null; then fail "compose.yml was written without a sum"; fi
 cmp -s "$work/first/compose.yml" "$compose" || fail "compose.yml was replaced without a sum"
 echo 'PASS: a file that cannot be written or read in full replaces nothing'
+
+# ---- the images
+[[ $(image_repo docker.io/a/b:1@sha256:c) == docker.io/a/b && $(image_repo registry.example.org:5000/b:1) == registry.example.org:5000/b &&
+  $(image_repo registry.example.org:5000/b) == registry.example.org:5000/b ]] || fail "the name of an image"
+for part in chat-relay livekit caddy; do
+  ref=$(comp_default "$part")
+  [[ $ref =~ ^docker\.io/[a-z0-9/-]+:v?[0-9]+(\.[0-9]+)+@sha256:[0-9a-f]{64}$ ]] || fail "$part is not named by version and digest: $ref"
+  # This container has neither curl nor Docker: a pin comes out only when nobody is asked for it.
+  [[ $(target_pin "$part") == "$(image_repo "$ref")@${ref#*@}" ]] || fail "$part: the digest it is named by is not its pin"
+done
+chart="$repo/k8s/helm/distortion/values.yaml"
+[[ $(comp_default chat-relay) == "$(sed -n 's/^  chatRelay: //p' "$chart")" && $(comp_default livekit) == "$(sed -n 's/^  livekit: //p' "$chart")" ]] ||
+  fail "the script and the Helm chart name different images"
+echo 'PASS: the relay, LiveKit and Caddy are named by version and digest, the digest is the pin, and the Helm chart names the same'
+
+# old_env image: .env as an older script wrote it on a test server, with this image for LiveKit
+old_env() {
+  printf '%s\n' '# After editing, run: distortion apply' DISTORTION_TLS=caddy DISTORTION_IMAGE_GATEWAY=docker.io/toughspirit/distortion-gateway:develop \
+    DISTORTION_IMAGE_CHAT_RELAY=docker.io/evoluhq/relay:4.2.13 "DISTORTION_IMAGE_LIVEKIT=$1" DISTORTION_IMAGE_CADDY=docker.io/livekit/caddyl4:v2.11.3 \
+    "GATEWAY_DOMAIN=$GATEWAY_DOMAIN" "LIVEKIT_KEYS=$LIVEKIT_KEYS" >"$DS_DIR/.env"
+  load_env
+}
+old_env docker.io/livekit/livekit-server:v1.13.4
+for part in chat-relay livekit caddy; do
+  [[ $(comp_ref "$part") == "$(comp_default "$part")" ]] || fail "an older .env keeps $part at $(comp_ref "$part")"
+done
+[[ $(comp_ref gateway) == docker.io/toughspirit/distortion-gateway:develop ]] || fail "a test server lost its tag: $(comp_ref gateway)"
+grep -vE '^DISTORTION_IMAGE_(CHAT_RELAY|LIVEKIT|CADDY)=' "$DS_DIR/.env" >"$work/env"
+render_all
+diff "$work/env" "$DS_DIR/.env" || fail "an older .env was not brought up to date"
+[[ $(stat -c %a "$DS_DIR/.env") == 600 ]] || fail ".env is open to others"
+old_env registry.example.org/livekit:1
+grep -vE '^DISTORTION_IMAGE_(CHAT_RELAY|CADDY)=' "$DS_DIR/.env" >"$work/env"
+render_all
+[[ $(comp_ref livekit) == registry.example.org/livekit:1 ]] || fail "an image of the owner's was replaced by $(comp_ref livekit)"
+diff "$work/env" "$DS_DIR/.env" || fail "the line of the owner's image did not stay alone"
+echo "PASS: what an older .env says of their versions does not count and goes; another image and our own images' tag stay"
+
+unset "${!DISTORTION_IMAGE_@}"
+DISTORTION_IMAGE_CADDY=registry.example.org/caddy:2
+write_env 2>/dev/null
+[[ $(sed -n 's/^DISTORTION_IMAGE_//p' "$DS_DIR/.env") == "GATEWAY=docker.io/toughspirit/distortion-gateway:main
+P2P=docker.io/toughspirit/distortion-p2p:main
+EXTERNAL_INTEGRATIONS=docker.io/toughspirit/distortion-external-integrations:main
+CADDY=registry.example.org/caddy:2
+BUFFER=docker.io/toughspirit/distortion-buffer:main" ]] || fail "a new .env names these images: $(grep '^DISTORTION_IMAGE_' "$DS_DIR/.env")"
+echo 'PASS: a new .env names our own images and what the owner chose, not the three the script names'

@@ -12,14 +12,15 @@
 #   distortion buffer on | off | status     buffered streaming (optional; only on servers that pass its checks)
 #   distortion traffic status | set | off  the traffic limits of a month and a day (optional)
 #
-# How updates work: every component is an image on Docker Hub, followed by its tag:
+# How updates work: every component is an image on Docker Hub. Our own are followed by their tag, the others are named
+# in this script by version and digest and move with it:
 #   docker.io/toughspirit/distortion-{gateway,p2p,external-integrations,buffer}:main   (DS_TAG=develop for test servers); the chat key
 #   holder runs the gateway's image (command keyholder) and enrols itself once the owner has registered; the buffer
 #   (buffered streaming) is optional and runs only where the owner turned it on
-#   evoluhq/relay, livekit/livekit-server, livekit/caddyl4 at the fixed versions production runs
+#   evoluhq/relay, livekit/livekit-server, livekit/caddyl4: see comp_default
 # The server runs each one pinned by digest (/opt/distortion/state/images.env). A systemd timer runs
 # `distortion nightly` at the owner's time: when no call is live it backs up the data (a cold copy, a few
-# seconds of downtime), and when a tag points at a new digest it pulls it, restarts, checks health, and on
+# seconds of downtime), and when a tag or this script names a new digest it pulls it, restarts, checks health, and on
 # failure puts the previous images and the data copy back and skips that digest from then on.
 #
 # The whole script is inside functions called from the last line, so a partial download runs nothing.
@@ -225,17 +226,23 @@ load_pins() {
 }
 installed() { [[ -f $DS_DIR/.env && -f $DS_DIR/state/images.env && -f $DS_DIR/compose.yml ]]; }
 
-# set_env_key KEY VALUE: replace or append one line of .env, keeping mode 600. The file is replaced only by a new one
-# that was written in full: every step checks itself, because some callers run where `set -e` does not apply. 1, with
-# .env and the variable as they were, when it could not be written.
-set_env_key() {
+# env_rewrite awk-argument…: .env as that awk program prints it, keeping mode 600. The file is replaced only by a new
+# one that was written in full: every step checks itself, because some callers run where `set -e` does not apply. 1,
+# with .env as it was, when it could not be written.
+env_rewrite() {
   local f="$DS_DIR/.env" tmp
   tmp=$(mktemp "$DS_DIR/.env.XXXXXX") || return 1
-  if ! { awk -v k="$1" -v v="$2" 'BEGIN {done = 0} index($0, k "=") == 1 {print k "=" v; done = 1; next} {print} END {if (!done) print k "=" v}' "$f" >"$tmp" &&
-    chmod 600 "$tmp" && mv "$tmp" "$f"; }; then
+  if ! { awk "$@" "$f" >"$tmp" && chmod 600 "$tmp" && mv "$tmp" "$f"; }; then
     rm -f -- "$tmp"
     return 1
   fi
+}
+
+# set_env_key KEY VALUE: replace or append one line of .env, and the variable; neither when .env cannot be written.
+set_env_key() {
+  # shellcheck disable=SC2016 # awk's own variables
+  env_rewrite -v k="$1" -v v="$2" \
+    'BEGIN {done = 0} index($0, k "=") == 1 {print k "=" v; done = 1; next} {print} END {if (!done) print k "=" v}' || return 1
   printf -v "$1" '%s' "$2"
 }
 
@@ -243,25 +250,47 @@ set_env_key() {
 
 comp_var() { local u=${1^^}; printf '%s' "${u//-/_}"; }
 
-# Our own images follow DS_TAG. The relay, LiveKit and Caddy are upstream images at a fixed version (the versions
-# production runs); a fixed tag never moves, so they change only when this script names a newer version.
+# Our own images follow DS_TAG. The relay, LiveKit and Caddy are other projects' images, named here by version and
+# digest: the digest is what a server runs, the version says what it is. A newer one is a new pair, here and (relay,
+# LiveKit) in k8s/helm/distortion/values.yaml.
 comp_default() {
   case $1 in
-    chat-relay) printf '%s' "docker.io/evoluhq/relay:4.2.14" ;;
-    livekit) printf '%s' "docker.io/livekit/livekit-server:v1.13.5" ;;
-    caddy) printf '%s' "docker.io/livekit/caddyl4:v2.11.3" ;;
+    chat-relay) printf '%s' "docker.io/evoluhq/relay:4.2.14@sha256:5c3659fca1232110c0082f35ee68209f320f6b43435b01693e63fb1c52ef5dc3" ;;
+    livekit) printf '%s' "docker.io/livekit/livekit-server:v1.13.5@sha256:3497163e15c48fef6e7830c78716f9e9d5edc28abf7aa90b61c86e93bbc306b1" ;;
+    caddy) printf '%s' "docker.io/livekit/caddyl4:v2.11.3@sha256:9dd090159a6042a907dbff0ce9dda27a21d2a559dc7b03b60a8e6b1b60b8348e" ;;
     *) printf '%s' "$DS_IMAGE_BASE/distortion-$1:$DS_TAG" ;;
   esac
 }
-# An older script wrote DISTORTION_IMAGE_GIFS into every .env: our own image there is read under its new name (the old
-# one gets no more updates), another image is kept.
+# image_repo name[:tag][@digest] -> name
+image_repo() {
+  local name=${1%%@*}
+  if [[ ${name##*/} == *:* ]]; then name=${name%:*}; fi
+  printf '%s' "$name"
+}
+# The image a part follows: what .env gives, else the default. Of a part that is named by digest above, a version of
+# the same image in .env does not count (an older script wrote one there); another image is the owner's choice.
+# An older script also wrote DISTORTION_IMAGE_GIFS into every .env: our own image there is read under its new name (the
+# old one gets no more updates), another image is kept.
 comp_ref() {
-  local v
+  local v default
+  default=$(comp_default "$1")
   v="DISTORTION_IMAGE_$(comp_var "$1")"; v=${!v:-}
   if [[ -z $v && $1 == external-integrations ]]; then
     v=${DISTORTION_IMAGE_GIFS:-}; v=${v/distortion-gifs:/distortion-external-integrations:}
   fi
-  printf '%s' "${v:-$(comp_default "$1")}"
+  if [[ $default == *@* && $(image_repo "$v") == "$(image_repo "$default")" ]]; then v=""; fi
+  printf '%s' "${v:-$default}"
+}
+# env_drop_images: the lines of .env that name an image and do not count (comp_ref) go, so that the file says what holds.
+env_drop_images() {
+  local c v gone=""
+  for c in "${COMPONENTS[@]}"; do
+    v="DISTORTION_IMAGE_$(comp_var "$c")"
+    if [[ -n ${!v:-} && ${!v} != "$(comp_ref "$c")" ]]; then gone+=" $v"; fi
+  done
+  [[ -n $gone ]] || return 0
+  # shellcheck disable=SC2016 # awk's own variables
+  env_rewrite -v gone="$gone " '{k = $0; sub(/=.*/, "", k)} !index(gone, " " k " ")'
 }
 comp_pin() { local v; v="PIN_$(comp_var "$1")"; printf '%s' "${!v:-}"; }
 comp_optional() { [[ " ${OPTIONAL[*]} " == *" $1 "* ]]; }
@@ -329,11 +358,12 @@ pull() {
   return 1
 }
 
-# target_pin component -> repo@sha256:… the component's tag points at now
+# target_pin component -> repo@sha256:… the component's tag points at now, or the digest it is named by
 target_pin() {
   local ref digest repo
   ref=$(comp_ref "$1")
-  repo=${ref%:*}
+  repo=$(image_repo "$ref")
+  if [[ $ref == *@* ]]; then printf '%s@%s' "$repo" "${ref#*@}"; return; fi
   if digest=$(remote_digest "$ref"); then printf '%s@%s' "$repo" "$digest"; return; fi
   # Not Docker Hub, or the registry API failed: ask Docker, which pulls.
   pull "$ref" || return 1
@@ -1221,8 +1251,13 @@ write_env() {
     echo "DISTORTION_AUTO_UPDATE=$DISTORTION_AUTO_UPDATE"
     echo "DISTORTION_UPDATE_TIME=$DISTORTION_UPDATE_TIME"
     echo "DISTORTION_UPDATE_TIMEZONE=$DISTORTION_UPDATE_TIMEZONE"
-    local c
-    for c in "${COMPONENTS[@]}"; do echo "DISTORTION_IMAGE_$(comp_var "$c")=$(comp_ref "$c")"; done
+    # A part the script names by digest gets no line, so that its version comes with the script; another image does.
+    local c ref
+    for c in "${COMPONENTS[@]}"; do
+      ref=$(comp_ref "$c")
+      if [[ $ref == *@* && $ref == "$(comp_default "$c")" ]]; then continue; fi
+      echo "DISTORTION_IMAGE_$(comp_var "$c")=$ref"
+    done
     echo "GATEWAY_DOMAIN=$GATEWAY_DOMAIN"
     echo "LIVEKIT_DOMAIN=$LIVEKIT_DOMAIN"
     echo "TURN_DOMAIN=$TURN_DOMAIN"
@@ -1386,6 +1421,7 @@ cmd_tune() {
 # ================================================================ rendering (compose.yml and the two configs)
 
 render_all() {
+  env_drop_images
   mkdir -p "$DS_DIR/config"
   chmod 755 "$DS_DIR/config"
   render_livekit
