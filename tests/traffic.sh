@@ -320,7 +320,7 @@ echo 'PASS: the installer asks once; a server with limits says them, one without
 # ---- compose, the folders, the timer
 GATEWAY_DOMAIN=gateway.example.org LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org
 DISTORTION_TLS=caddy DISTORTION_BUFFER=off
-render_compose
+render_all
 c="$DS_DIR/compose.yml"
 gateway=$(sed -n '/^  gateway:$/,/^  chat-relay:$/p' "$c"); p2p=$(sed -n '/^  p2p:$/,/^  livekit:$/p' "$c")
 [[ $gateway == *"      Traffic__StateFile: /app/traffic/state.json"* && $gateway == *"      - $DS_DIR/traffic:/app/traffic:ro"* ]] ||

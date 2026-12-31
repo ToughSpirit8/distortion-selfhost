@@ -358,7 +358,7 @@ new_server() {
   server
   T_REQUIRED_UP=1 T_BUFFER_UP=1 T_BUFFER_OK=1
   printf '%s\n' "GATEWAY_DOMAIN=$GATEWAY_DOMAIN" >"$DS_DIR/.env"
-  for f in preflight install_docker host_tuning offer_baseline mark_livekit_ip public_checks reach_checks show_claim; do eval "$f() { :; }"; done
+  for f in preflight install_docker host_tuning offer_baseline public_checks reach_checks show_claim; do eval "$f() { :; }"; done
   closing() { echo closing >>"$work/dc"; }
   first_pins() {
     printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"

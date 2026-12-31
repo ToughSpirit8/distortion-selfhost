@@ -26,7 +26,7 @@
 
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2026-12-30.4"
+SCRIPT_VERSION="2026-12-31.1"
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -496,10 +496,13 @@ unhealthy_list() {
 
 b64url() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
 
-# livekit_busy -> 0 when a room has someone in it. Asks LiveKit's RoomService with a 60-second token.
+# livekit_busy -> 0 when a room has someone in it. Asks LiveKit's RoomService with a 60-second token, made with the
+# keys the running LiveKit was started with: .env may have been edited since.
 livekit_busy() {
   command -v openssl >/dev/null || return 1
-  local key=${LIVEKIT_KEYS%%:*} secret=${LIVEKIT_KEYS#*: } now hdr pl sig out
+  local keys key secret now hdr pl sig out
+  keys=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' distortion-livekit 2>/dev/null | sed -n 's/^LIVEKIT_KEYS=//p') || keys=""
+  keys=${keys:-$LIVEKIT_KEYS} key=${keys%%:*} secret=${keys#*: }
   now=$(date +%s)
   hdr=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
   pl=$(printf '{"iss":"%s","nbf":%d,"exp":%d,"video":{"roomList":true}}' "$key" $((now - 10)) $((now + 60)) | b64url)
@@ -1390,10 +1393,25 @@ render_all() {
   render_compose
 }
 
+# write_config file mode <content: a file of the configuration is replaced only by a new one that was written in full.
+# 1, with the file as it was, when it could not be: some callers run where `set -e` does not apply.
+write_config() {
+  local f="$DS_DIR/$1"
+  if ! { cat >"$f.new" && chmod "$2" "$f.new" && mv "$f.new" "$f"; }; then
+    rm -f -- "$f.new"
+    return 1
+  fi
+}
+
+# config_sum livekit|caddy -> the SHA-256 of its file. LiveKit and Caddy read their file only when they start, so the
+# sum stands in a label of the service in compose.yml: `docker compose up` starts the part again when its file is
+# another one, and leaves it alone when it is not.
+config_sum() { sha256sum <"$DS_DIR/config/$1.yaml" | cut -d' ' -f1; }
+
 render_livekit() {
   local key=${LIVEKIT_KEYS%%:*} ice_lite=true
   if [[ ${RTC_BEHIND_NAT:-$BEHIND_NAT} == 1 ]]; then ice_lite=false; fi
-  cat >"$DS_DIR/config/livekit.yaml.new" <<EOF
+  write_config config/livekit.yaml 644 <<EOF
 # Written by distortion; your changes are replaced. Settings live in $DS_DIR/.env.
 port: 7880
 rtc:
@@ -1424,8 +1442,6 @@ webhook:
   urls:
     - http://127.0.0.1:8082/api/livekit/webhook
 EOF
-  chmod 644 "$DS_DIR/config/livekit.yaml.new"
-  mv "$DS_DIR/config/livekit.yaml.new" "$DS_DIR/config/livekit.yaml"
 }
 
 render_caddy() {
@@ -1437,7 +1453,7 @@ render_caddy() {
             - module: acme
               email: \"$ACME_EMAIL\""
   fi
-  cat >"$DS_DIR/config/caddy.yaml.new" <<EOF
+  write_config config/caddy.yaml 644 <<EOF
 # Written by distortion; your changes are replaced. One :443 listener serves the gateway, LiveKit and TURN/TLS,
 # chosen by TLS server name; :80 redirects to HTTPS and answers Let's Encrypt's HTTP challenges.
 logging:
@@ -1510,8 +1526,6 @@ $acme
                   - dial:
                       - "127.0.0.1:8082"
 EOF
-  chmod 644 "$DS_DIR/config/caddy.yaml.new"
-  mv "$DS_DIR/config/caddy.yaml.new" "$DS_DIR/config/caddy.yaml"
 }
 
 render_compose() {
@@ -1549,9 +1563,8 @@ render_compose() {
   # (turned on and its image pinned). It never waits for it: with the buffer down it answers 503 for buffered streams.
   local buffer_env="" buffer_net="" buffer_service=""
   # GIFs, stickers and sounds from links: the gateway is pointed at the external-integrations service, and joins its
-  # network (`gifs`), only while that service can run (its image is pinned). It was part of the gateway until
-  # 2026-12-26: a gateway image from before that ignores the line and serves GIFs itself, from the same folder. A newer
-  # gateway without the service shows no GIFs and works otherwise.
+  # network (`gifs`), only while that service can run (its image is pinned). Without the service the gateway shows no
+  # GIFs and works otherwise; an older gateway image ignores the line and serves GIFs itself, from the same folder.
   local gifs_env="" gifs_net="" gifs_service
   gifs_service=$(gifs_service_yaml)
   if comp_enabled external-integrations; then
@@ -1565,7 +1578,10 @@ render_compose() {
     buffer_net=", buffer"
   fi
   if comp_wanted buffer; then buffer_service=$(buffer_service_yaml); fi
-  cat >"$DS_DIR/compose.yml.new" <<EOF
+  local livekit_sum caddy_sum=""
+  livekit_sum=$(config_sum livekit) || return 1
+  if [[ $DISTORTION_TLS == caddy ]]; then caddy_sum=$(config_sum caddy) || return 1; fi
+  write_config compose.yml 600 <<EOF
 # Written by distortion $SCRIPT_VERSION; your changes are replaced. Settings live in $DS_DIR/.env,
 # image digests in $DS_DIR/state/images.env. Run: distortion apply
 name: distortion
@@ -1705,8 +1721,11 @@ $gifs_service
     restart: unless-stopped
     stop_grace_period: 60s
     network_mode: host
-    # Calls come first on a small host (measured 2026-12-08/09): memory.low keeps LiveKit's pages resident instead of
-    # evicted and re-read mid-call, and cpu.weight ~5x every other container lets media go first when the host is busy.
+    # The sum of config/livekit.yaml: LiveKit reads that file only when it starts, and another sum starts it again.
+    labels:
+      distortion.livekit-yaml: "$livekit_sum"
+    # Calls come first on a small host: memory.low keeps LiveKit's pages resident instead of evicted and re-read
+    # mid-call, and cpu.weight ~5x every other container lets media go first when the host is busy.
     mem_reservation: 200m
     cpu_shares: 8192
     environment:
@@ -1722,6 +1741,9 @@ $gifs_service
     container_name: distortion-caddy
     restart: unless-stopped
     network_mode: host
+    # The sum of config/caddy.yaml, as for LiveKit.
+    labels:
+      distortion.caddy-yaml: "$caddy_sum"
     command: [run, --config, /config/caddy.yaml, --adapter, yaml]
     volumes:
       - $DS_DIR/config:/config:ro
@@ -1773,8 +1795,6 @@ networks:
   buffer:
     internal: true
 EOF
-  chmod 600 "$DS_DIR/compose.yml.new"
-  mv "$DS_DIR/compose.yml.new" "$DS_DIR/compose.yml"
 }
 
 # The external-integrations service: GIFs and stickers (the providers, each person's library and the shared files) and
@@ -2443,7 +2463,7 @@ buffer_off() {
   lock_or_die
   step "Buffered streaming"
   if ! comp_wanted buffer && ! docker inspect distortion-buffer >/dev/null 2>&1; then ok "Already off"; return 0; fi
-  if comp_enabled buffer && [[ $NOW == 0 ]] && livekit_busy; then
+  if [[ $NOW == 0 ]] && livekit_busy; then
     die "A call is live. Turning buffered streaming off restarts the gateway; 'distortion buffer off --now' does it anyway."
   fi
   buffer_remove
@@ -3088,14 +3108,10 @@ EOF
 
 # ================================================================ commands: ipwatch, export-keys
 
-# What LiveKit was last started with (it reads node_ip at start only).
-livekit_ip_file() { printf '%s' "$DS_DIR/state/livekit-ip"; }
-mark_livekit_ip() { printf '%s\n' "$NODE_PUBLIC_IP" >"$(livekit_ip_file)"; }
-
 cmd_ipwatch() {
   require_installed
   lock_or_die
-  local now running answer
+  local now written running answer
   now=$(public_ip) || return 0
   if [[ $now != "$NODE_PUBLIC_IP" ]]; then
     history_log "public address changed: $NODE_PUBLIC_IP -> $now"
@@ -3104,20 +3120,25 @@ cmd_ipwatch() {
       if [[ $answer == OK ]]; then history_log "DuckDNS $DISTORTION_DUCKDNS_NAME.duckdns.org -> $now"
       else history_log "DuckDNS update failed (${answer:-no answer})"; fi
     fi
+    # .env last: a run that stops before it does all of this again.
+    NODE_PUBLIC_IP=$now
+    render_all
     set_env_key NODE_PUBLIC_IP "$now"
     if [[ -n $DISTORTION_CLOUDFLARE_TOKEN ]] && command -v python3 >/dev/null; then
       CLOUDFLARE_TOKEN=$DISTORTION_CLOUDFLARE_TOKEN
       if cloudflare_set_records 2>/dev/null; then history_log "Cloudflare records -> $now"
       else history_log "Cloudflare update failed"; fi
     fi
-    render_livekit
   fi
-  running=$(cat "$(livekit_ip_file)" 2>/dev/null || true)
-  [[ $running != "$NODE_PUBLIC_IP" ]] || return 0
-  # LiveKit announces its address to every caller: restart it on the new one, but never during a call.
+  # LiveKit announces its address to every caller and reads it only when it starts. The label compose.yml gives it and
+  # the one of the container that was started say whether that start is still due, also when a call put it off before.
+  # On standby it is stopped, and starts with the new file when standby ends.
+  written=$(sed -n 's/^      distortion\.livekit-yaml: "\(.*\)"$/\1/p' "$DS_DIR/compose.yml")
+  running=$(docker inspect -f '{{if ne .State.Status "created"}}{{with index .Config.Labels "distortion.livekit-yaml"}}{{.}}{{end}}{{end}}' \
+    distortion-livekit 2>/dev/null || true)
+  if [[ $running == "$written" ]] || traffic_standby; then return 0; fi
   if livekit_busy; then history_log "LiveKit moves to $NODE_PUBLIC_IP after the current call"; return 0; fi
-  if ! traffic_standby; then docker restart distortion-livekit >/dev/null; fi
-  mark_livekit_ip
+  dc up -d --no-deps livekit
   history_log "LiveKit restarted on $NODE_PUBLIC_IP"
 }
 
@@ -3163,6 +3184,16 @@ require_installed() {
   load_pins
 }
 
+# put_off manual|nightly -> 0 when a live call puts an update off, because it restarts what changes; never with --now.
+# `distortion update` ends here and says how to go on. The nightly run, which has waited for the end of a call before,
+# goes on without the update and tries the next night.
+put_off() {
+  if [[ $NOW == 1 ]] || ! livekit_busy; then return 1; fi
+  if [[ $1 != nightly ]]; then die "A call is live right now. Run 'distortion update --now' to update anyway (it drops the call)."; fi
+  history_log "update postponed: a call is live"
+  warn "A call is live; trying tomorrow."
+}
+
 # do_update mode: manual|nightly|check -> 0 up to date or updated, 1 failed (rolled back)
 do_update() {
   # changed: the parts every server runs; extra: the optional ones, which are handled on their own.
@@ -3185,14 +3216,7 @@ do_update() {
   if ((${#changed[@]} + ${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
   if [[ $mode == check ]]; then say "  Run 'distortion update' to install."; return 0; fi
 
-  if [[ $NOW == 0 ]] && livekit_busy; then
-    if [[ $mode == nightly ]]; then
-      wait_idle 120 || { history_log "update postponed: a call was live for 2 hours"; warn "A call stayed live for 2 hours; trying tomorrow."; return 0; }
-    else
-      die "A call is live right now. Run 'distortion update --now' to update anyway (it drops the call)."
-    fi
-  fi
-
+  if put_off "$mode"; then return 0; fi
   step "Downloading"
   for c in "${changed[@]}"; do
     pull "${next[$c]}" || die "Could not download ${next[$c]}. Nothing was changed."
@@ -3203,9 +3227,11 @@ do_update() {
     else warn "$c: could not download ${next[$c]}; it stays as it is until the next update."; next[$c]=${was[$c]}; fi
   done
   extra=("${kept[@]}")
+  if ((${#changed[@]} + ${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
+  # The download took time: a call that started since is not cut off either.
+  if put_off "$mode"; then return 0; fi
 
   if ((${#changed[@]} == 0)); then
-    if ((${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
     # Only an optional part changed. It holds nothing to copy, and nothing else gets a new image: compose restarts
     # that part alone (and the gateway, the first time, to point it at the part). The pins of the last full update
     # stay as they are for 'distortion rollback'.
@@ -3349,7 +3375,7 @@ cmd_update() {
   require_installed
   refresh_script "${DS_ARGS[@]}"
   lock_or_die
-  apply_script_changes
+  apply_script_changes manual
   do_update manual || die "The update failed and the server went back to the previous version. See: distortion status"
   local mirror
   if mirror=$(mirror_fetch); then ok "Client mirror: asked its peers for new clients now ($mirror)"
@@ -3372,8 +3398,13 @@ cmd_nightly() {
   fi
   do_backup nightly 7
   if [[ $DISTORTION_AUTO_UPDATE == true ]]; then
-    apply_script_changes
-    do_update nightly || true
+    # The backup took time: a call that started since is waited for once more.
+    if livekit_busy && ! wait_idle 120; then
+      history_log "update postponed: a call was live for 2 hours"
+    else
+      apply_script_changes nightly
+      do_update nightly || true
+    fi
     mirror_fetch >/dev/null || true
   fi
   buffer_nightly || true
@@ -3391,6 +3422,7 @@ cmd_backup() {
 cmd_rollback() {
   require_installed
   lock_or_die
+  if [[ $NOW == 0 ]] && livekit_busy; then die "A call is live, and going back restarts the server. Use --now to do it anyway."; fi
   [[ -f $DS_DIR/state/images.prev.env ]] || die "There is no earlier version to go back to."
   local snap
   snap=$(find "$DS_DIR/snapshots" -maxdepth 1 -name 'pre-update-*.tar' -printf '%T@ %f\n' 2>/dev/null | sort -rn | cut -d' ' -f2- | head -n1)
@@ -3430,13 +3462,14 @@ cmd_autoupdate() { # on|off|time HH:MM [TZ]
 cmd_apply() {
   require_installed
   lock_or_die
+  if [[ $NOW == 0 ]] && livekit_busy; then
+    die "A call is live, and this restarts what changed. Run it again when the call has ended, or add --now (it can drop the call). Nothing was changed."
+  fi
   step "Applying $DS_DIR/.env"
   render_all
   prepare_dirs
   open_swarm_port || true
   stack_up --remove-orphans
-  if ! traffic_standby; then docker restart distortion-livekit >/dev/null 2>&1 || true; fi
-  mark_livekit_ip
   install_timer
   if wait_healthy 300; then ok "All services healthy"; else warn "Not ready: $(unhealthy_list)"; fi
 }
@@ -3477,10 +3510,12 @@ refresh_script() {
   DS_REEXEC=1 exec "$DS_BIN" "$@"
 }
 
-# apply_script_changes: after refresh_script, the new script's configuration (compose file, timer) is written and
-# what changed is restarted, as `distortion apply` does; the caller holds the lock and has waited for no live call.
+# apply_script_changes manual|nightly: after refresh_script, the new script's configuration (compose file, timer) is
+# written and what changed is restarted, as `distortion apply` does. A run that a call put off is made up for by the
+# next one: compose.yml still says which script wrote it. The caller holds the lock.
 apply_script_changes() {
-  [[ ${DS_REEXEC:-0} == 1 ]] || return 0
+  if [[ ${DS_REEXEC:-0} != 1 && $(head -n 1 "$DS_DIR/compose.yml") == "# Written by distortion $SCRIPT_VERSION;"* ]]; then return 0; fi
+  if put_off "$1"; then return 0; fi
   rewrite_configuration
 }
 # rewrite_configuration: this script's configuration over the one an earlier script wrote. An optional part that
@@ -3769,7 +3804,6 @@ first_pins() {
 first_start() {
   step "Starting"
   required_up --remove-orphans
-  mark_livekit_ip
   if wait_healthy 300; then ok "All services healthy"
   else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
   comp_enabled buffer || return 0
@@ -3903,7 +3937,7 @@ After installing (as root):
   distortion status              what runs, image versions, recent events
   distortion check               is there an update?
   distortion update [--now]      update now; --now even during a call
-  distortion rollback            back to the version before the last update, with its data
+  distortion rollback [--now]    back to the version before the last update, with its data
   distortion backup [--now]      copy the data now (a few seconds of downtime)
   distortion export-keys         a password-protected copy of the server's keys, to keep elsewhere
   distortion tune                show and apply the server-wide network settings for calls
@@ -3916,7 +3950,7 @@ After installing (as root):
   distortion traffic status|set|off
                                  traffic limits: what was used of the day's and the month's limit; set asks for
                                  them (your provider's monthly limit, and a daily one); off removes them
-  distortion apply              rewrite the configuration from $DS_DIR/.env and restart what changed
+  distortion apply [--now]       rewrite the configuration from $DS_DIR/.env and restart what changed
   distortion self-update         get the newest version of this script
   distortion optimize [options]  preview/apply VPS tuning (see optimize --help)
   distortion uninstall           remove (keeps your data unless you confirm)

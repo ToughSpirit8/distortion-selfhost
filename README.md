@@ -134,8 +134,8 @@ Your hosting provider's own firewall is outside the server, so the script handle
 
 Each night at the time you chose, the server:
 
-0. **Updates this script** when GitHub has a different version that passes a syntax check, then carries on with the new one and rewrites the configuration from it (as `distortion apply` would). New settings reach every server this way, without anyone logging in. Set `DISTORTION_SELF_UPDATE=false` in `/opt/distortion/.env` to turn it off. `distortion update` does the same.
-1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night.
+0. **Updates this script** when GitHub has a different version that passes a syntax check, then carries on with the new one. After the copy of the data it rewrites the configuration and restarts what changed, as `distortion apply` would; LiveKit and Caddy are started again when their file in `config/` is another one. New settings reach every server this way, without anyone logging in. Set `DISTORTION_SELF_UPDATE=false` in `/opt/distortion/.env` to turn it off. `distortion update` does the same.
+1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night. The same holds for a call that starts later in the run: nothing is restarted while it lasts.
 2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
 3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs), p2p and the buffer (where buffered streaming is on) follow their `:main` tag. The chat relay, LiveKit and Caddy stay at the fixed versions production runs, and move when the script names newer ones.
 4. **If a part has a new image:** it downloads it first, copies the data again, restarts, and checks every service.
@@ -287,7 +287,7 @@ After installing, run these as root (`sudo`):
 | `distortion status` | What is running, image versions, the next nightly run, recent events |
 | `distortion check` | Whether an update is available |
 | `distortion update` | Update now. If a call is live, it refuses unless you add `--now` |
-| `distortion rollback` | Go back to the version before the last update, with its data |
+| `distortion rollback` | Go back to the version before the last update, with its data. If a call is live, it refuses unless you add `--now` |
 | `distortion backup` | Copy the data now (a few seconds of downtime) |
 | `distortion export-keys` | A password-protected copy of the server's keys, to keep on another computer |
 | `distortion tune` | Show and apply the server-wide network settings for calls, and offer the full server baseline |
@@ -295,7 +295,7 @@ After installing, run these as root (`sudo`):
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
 | `distortion buffer on` / `off` / `status` | Buffered streaming: check the server and turn it on or change how much disk it may use, turn it off, or show it (see above) |
 | `distortion traffic status` / `set` / `off` | Traffic limits: show what was used and what holds now, ask for the limits again, or remove them (see above) |
-| `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed |
+| `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed. If a call is live, it refuses unless you add `--now` |
 | `distortion self-update` | Get the newest version of this script, then run `distortion apply` (the nightly run and `distortion update` do this on their own) |
 | `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name. To remove everything, see [Uninstall](#uninstall) |
 
