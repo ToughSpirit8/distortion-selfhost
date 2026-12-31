@@ -2,7 +2,8 @@
 # shellcheck disable=SC2034 # settings the loaded script reads
 # The configuration the script writes: LiveKit's and Caddy's files and their sums in compose.yml, by which a part is
 # started again when its file is another one and left alone when it is not; the images it names, with what an older
-# script left of them in .env; a configuration that a call put off, and which script it is of.
+# script left of them in .env; a configuration that a call put off, and which script it is of; a call that begins
+# while an update runs.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/configuration.sh
 set -Eeuo pipefail
@@ -176,3 +177,47 @@ cmp "$work/fetched" /usr/local/bin/distortion || fail "under curl|bash another f
 /usr/local/bin/distortion 2>/dev/null
 starts 4 "the script that a server was installed with is not the one that is noted"
 echo 'PASS: a script is told from another one with the same number, also when it was replaced while it ran or came through curl|bash'
+
+# ---- a call that begins as soon as an update has started its new parts, and goes on
+# The whole commands, with stand-ins for what reaches Docker, the network and systemd; `broken` names those that fail.
+set_env_key DISTORTION_AUTO_UPDATE true
+for f in refresh_script pull docker sleep stop_writers restore_snapshot; do eval "$f() { :; }"; done
+works() { [[ " $broken " != *" $1 "* ]]; }
+for f in optional_up stack_up container_ok wait_healthy; do eval "$f() { works $f; }"; done
+required_up() { call=1; works required_up; }
+take_snapshot() { printf '%s' "$work/snap.tar"; }
+install_timer() { : >"$work/timers"; }
+target_pin() { if [[ $1 == "$part" ]]; then printf 'docker.io/a/%s@sha256:new' "$1"; else printf 'docker.io/a/%s@sha256:old' "$1"; fi; }
+# run_with update|nightly part broken: that command, where this part has a new image and the script is a new one
+run_with() {
+  local command=$1 part=$2 broken=$3 c
+  local -A pins=()
+  for c in "${COMPONENTS[@]}"; do pins[$c]=docker.io/a/$c@sha256:old; done
+  write_pins pins
+  rm -f "$DS_DIR"/state/{script,history.log,quarantine} "$work/timers"
+  (call=0; "cmd_$command") 2>"$work/said"
+}
+# What the update could start runs, whether it kept the new image or went back. What is left (the firewall, the timers,
+# the note) restarts nothing: it is done, and nobody reads that a call put the update off.
+for case in 'update livekit -' 'nightly livekit -' 'update external-integrations -' 'nightly external-integrations -' \
+  'update external-integrations container_ok' 'nightly livekit wait_healthy'; do
+  read -r command part broken <<<"$case"
+  run_with "$command" "$part" "$broken" || fail "$case ended with an error: $(cat "$work/said")"
+  [[ -e $work/timers && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$(script_id)" ]] || fail "$case left the timers or the note: $(cat "$work/said")"
+  if grep -h 'A call is live\|postponed' "$work/said" "$DS_DIR/state/history.log"; then fail "$case speaks of a call"; fi
+done
+# What it could not start would restart a part: that waits for the end of the call.
+for case in 'update external-integrations required_up' 'update external-integrations optional_up' \
+  'update external-integrations container_ok stack_up' 'update livekit stack_up'; do
+  read -r command part broken <<<"$case"
+  if run_with "$command" "$part" "$broken"; then fail "$case: a start that failed counts as done"; fi
+  grep -q 'A call is live' "$work/said" || fail "$case ended otherwise than by the call: $(cat "$work/said")"
+  [[ ! -e $work/timers && ! -e $DS_DIR/state/script ]] || fail "$case: a start that failed is noted as done"
+done
+echo 'PASS: an update finishes what it has started when a call begins meanwhile; what it could not start waits for the end of the call'
+# A server on standby: the update stops again what it started with the rest, for nothing after it does.
+traffic_standby() { :; }
+traffic_hold() { : >"$work/held"; }
+run_with nightly external-integrations - || fail "an update on standby ended with an error: $(cat "$work/said")"
+[[ -e $work/held ]] || fail "an optional part's update left running what standby stops"
+echo 'PASS: on standby, an update of an optional part alone leaves LiveKit stopped'

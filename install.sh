@@ -475,6 +475,13 @@ stack_up() {
   # whatever started them: an update, `distortion apply`, a rollback.
   if traffic_standby; then traffic_hold; fi
 }
+# start_configuration: everything is started with the configuration that this run has written. CONFIGURATION_RUNS is 1
+# when that has succeeded: from then on nothing of it is left that restarts a part.
+CONFIGURATION_RUNS=0
+start_configuration() {
+  CONFIGURATION_RUNS=0
+  if stack_up --remove-orphans >/dev/null 2>&1; then CONFIGURATION_RUNS=1; fi
+}
 
 container_ok() {
   local st
@@ -3293,9 +3300,11 @@ do_update() {
     write_pins next
     load_pins
     render_all
-    required_up --remove-orphans >/dev/null 2>&1 || true
-    optional_up || true
+    if required_up --remove-orphans >/dev/null 2>&1; then CONFIGURATION_RUNS=1; fi
+    optional_up || CONFIGURATION_RUNS=0
     settle_optional was "${extra[@]}"
+    # As after stack_up: what standby keeps stopped was started with the rest.
+    if traffic_standby; then traffic_hold; fi
     wait_healthy 120 || warn "Not every service is healthy after the update: $(unhealthy_list)"
     docker image prune -f >/dev/null 2>&1 || true
     return 0
@@ -3322,7 +3331,7 @@ do_update() {
     optional_up || true
     if ((${#extra[@]} > 0)); then settle_optional was "${extra[@]}"; fi
     # One that kept its image and still cannot be started is dropped.
-    stack_up --remove-orphans >/dev/null 2>&1 || true
+    start_configuration
     docker image prune -f >/dev/null 2>&1 || true
     return 0
   fi
@@ -3375,7 +3384,7 @@ settle_optional() {
   for c in "${failed[@]}"; do
     if [[ -z ${_so_was[$c]:-} ]]; then docker rm -f "distortion-$c" >/dev/null 2>&1 || true; fi
   done
-  stack_up --remove-orphans >/dev/null 2>&1 || true
+  start_configuration
 }
 
 # keep_optional_pins name-of-the-pins-before: after the earlier pins came back. An optional part they do not name
@@ -3411,7 +3420,7 @@ roll_back() { # snapshot
   load_pins
   keep_optional_pins before
   render_all
-  stack_up --remove-orphans >/dev/null 2>&1 || true
+  start_configuration
   if wait_healthy 300; then ok "Back on the previous version, with the data from before the update."
   else warn "The previous version is not healthy either. See: distortion status, and docker logs distortion-gateway"; fi
 }
@@ -3567,10 +3576,11 @@ refresh_script() {
 
 # apply_script_changes manual|nightly: after refresh_script, the new script's configuration (compose file, timer) is
 # written and what changed is restarted, as `distortion apply` does. A run that a call put off is made up for by the
-# next one: state/script still names the script before. The caller holds the lock.
+# next one: state/script still names the script before. When do_update has started the configuration, what is left
+# restarts nothing and waits for no call. The caller holds the lock.
 apply_script_changes() {
   if [[ ${DS_REEXEC:-0} != 1 && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$(script_id)" ]]; then return 0; fi
-  if put_off "$1"; then return 0; fi
+  if [[ $CONFIGURATION_RUNS == 0 ]] && put_off "$1"; then return 0; fi
   step "Bringing this server up to script $SCRIPT_VERSION"
   rewrite_configuration
   ok "Configuration written; what changed was restarted"
@@ -3578,10 +3588,12 @@ apply_script_changes() {
 # rewrite_configuration: this script's configuration over the one an earlier script wrote. An optional part that
 # does not start with it is dropped, with a warning; it never stops the command.
 rewrite_configuration() {
-  render_all
-  prepare_dirs
+  if [[ $CONFIGURATION_RUNS == 0 ]]; then
+    render_all
+    prepare_dirs
+    stack_up --remove-orphans >/dev/null
+  fi
   open_swarm_port || true
-  stack_up --remove-orphans >/dev/null
   install_timer >/dev/null 2>&1 || true
   configuration_done
   history_log "configuration rewritten by script $SCRIPT_VERSION"
