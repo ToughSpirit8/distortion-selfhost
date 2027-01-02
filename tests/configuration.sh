@@ -2,8 +2,7 @@
 # shellcheck disable=SC2034 # settings the loaded script reads
 # The configuration the script writes: LiveKit's and Caddy's files and their sums in compose.yml, by which a part is
 # started again when its file is another one and left alone when it is not; the images it names, with what an older
-# script left of them in .env; a configuration that a call put off, and which script it is of; a call that begins
-# while an update runs, or while `distortion rollback` asks.
+# script left of them in .env. What a server does with it: tests/server.sh.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/configuration.sh
 set -Eeuo pipefail
@@ -102,12 +101,12 @@ for part in chat-relay livekit caddy; do
 done
 [[ $(comp_ref gateway) == docker.io/toughspirit/distortion-gateway:develop ]] || fail "a test server lost its tag: $(comp_ref gateway)"
 grep -vE '^DISTORTION_IMAGE_(CHAT_RELAY|LIVEKIT|CADDY)=' "$DS_DIR/.env" >"$work/env"
-render_all
+env_drop_images
 diff "$work/env" "$DS_DIR/.env" || fail "an older .env was not brought up to date"
 [[ $(stat -c %a "$DS_DIR/.env") == 600 ]] || fail ".env is open to others"
 old_env registry.example.org/livekit:1
 grep -vE '^DISTORTION_IMAGE_(CHAT_RELAY|CADDY)=' "$DS_DIR/.env" >"$work/env"
-render_all
+env_drop_images
 [[ $(comp_ref livekit) == registry.example.org/livekit:1 ]] || fail "an image of the owner's was replaced by $(comp_ref livekit)"
 diff "$work/env" "$DS_DIR/.env" || fail "the line of the owner's image did not stay alone"
 echo "PASS: what an older .env says of their versions does not count and goes; another image and our own images' tag stay"
@@ -121,121 +120,3 @@ EXTERNAL_INTEGRATIONS=docker.io/toughspirit/distortion-external-integrations:mai
 CADDY=registry.example.org/caddy:2
 BUFFER=docker.io/toughspirit/distortion-buffer:main" ]] || fail "a new .env names these images: $(grep '^DISTORTION_IMAGE_' "$DS_DIR/.env")"
 echo 'PASS: a new .env names our own images and what the owner chose, not the three the script names'
-
-# ---- a configuration that a call put off
-# Stand-ins: the call, and what reaches Docker, the firewall and systemd.
-call=1 started=0
-livekit_busy() { [[ $call == 1 ]]; }
-stack_up() { started=$((started + 1)); }
-for f in prepare_dirs open_swarm_port install_timer; do eval "$f() { :; }"; done
-apply_script_changes nightly 2>/dev/null
-[[ $started == 0 ]] || fail "a configuration was started during a call"
-call=0
-apply_script_changes nightly 2>/dev/null
-[[ $started == 0 ]] || fail "what a call put off was started later in the same run"
-PUT_OFF=0 # the next run
-render_all
-apply_script_changes nightly 2>/dev/null
-[[ $started == 1 ]] || fail "a configuration that a call put off is not started once its files are written"
-apply_script_changes nightly 2>/dev/null
-[[ $started == 1 ]] || fail "the same configuration was started again"
-echo 'PASS: a configuration that a call put off is started by the next run, also when its files are written already, and only once'
-
-# ---- which script a configuration is of: another one can have the same number
-# script_with line: a script of its own with this number: the installer, stand-ins for the server and the line. It ends
-# as a nightly run does, during a call with CALL=1.
-cat >"$work/stand-ins" <<'END'
-livekit_busy() { [[ $CALL == 1 ]]; }
-stack_up() { echo up >>"$DS_DIR/started"; }
-for f in render_all prepare_dirs open_swarm_port install_timer; do eval "$f() { :; }"; done
-END
-script_with() { sed '$d' "$repo/install.sh"; cat "$work/stand-ins"; printf '%s\n' "$1" 'apply_script_changes nightly'; }
-run() { script_with "$1" >"$work/script.sh"; bash "$work/script.sh" 2>/dev/null; }
-starts() { local n; n=$(grep -c . "$DS_DIR/started" || true); [[ $n == "$1" ]] || fail "$2 (started $n times, not $1)"; }
-export DS_DIR CALL=0
-rm "$DS_DIR/state/script"
-run '# one'; run '# one'
-starts 1 "the configuration of the same script was started twice"
-CALL=1 run '# another'
-starts 1 "a configuration was started during a call"
-run '# another'
-starts 2 "a script that a call put off is taken for the one before, which has the same number"
-# shellcheck disable=SC2016 # expanded by the script that runs
-{
-  # A newer script takes the file's place while one runs: the one that ran is the one that is noted.
-  replaced='stack_up() { echo up >>"$DS_DIR/started"; echo "# newer" >"$0.new"; mv "$0.new" "$0"; }'
-  run "$replaced"; run "$replaced"
-  starts 3 "a script that was replaced while it ran is not the one that is noted"
-  # Under curl|bash the script has no file (a file called main, as bash calls it then, is not the script): the command is
-  # fetched, and it is what is noted.
-  script_with '# fetched' >"$work/fetched"
-  mkdir "$work/folder"; echo 'echo another program' >"$work/folder/main"
-  { sed '$d' "$repo/install.sh"; cat "$work/stand-ins"; printf '%s\n' 'curl() { cp "$FETCHED" "${@: -1}"; }' install_self rewrite_configuration; } |
-    (cd "$work/folder"; FETCHED="$work/fetched" bash) 2>/dev/null
-}
-cmp "$work/fetched" /usr/local/bin/distortion || fail "under curl|bash another file became the command"
-/usr/local/bin/distortion 2>/dev/null
-starts 4 "the script that a server was installed with is not the one that is noted"
-echo 'PASS: a script is told from another one with the same number, also when it was replaced while it ran or came through curl|bash'
-
-# ---- a call that begins as soon as an update has started its new parts, and goes on
-# The whole commands, with stand-ins for what reaches Docker, the network and systemd; `broken` names those that fail.
-set_env_key DISTORTION_AUTO_UPDATE true
-for f in refresh_script pull docker sleep stop_writers restore_snapshot; do eval "$f() { :; }"; done
-works() { [[ " $broken " != *" $1 "* ]]; }
-for f in optional_up stack_up container_ok wait_healthy; do eval "$f() { works $f; }"; done
-required_up() { call=1; works required_up; }
-take_snapshot() { printf '%s' "$work/snap.tar"; }
-install_timer() { : >"$work/timers"; }
-target_pin() { if [[ $1 == "$part" ]]; then printf 'docker.io/a/%s@sha256:new' "$1"; else printf 'docker.io/a/%s@sha256:old' "$1"; fi; }
-# run_with update|nightly part broken: that command, where this part has a new image and the script is a new one
-run_with() {
-  local command=$1 part=$2 broken=$3 c
-  local -A pins=()
-  for c in "${COMPONENTS[@]}"; do pins[$c]=docker.io/a/$c@sha256:old; done
-  write_pins pins
-  rm -f "$DS_DIR"/state/{script,history.log,quarantine} "$work/timers"
-  (call=0; "cmd_$command") 2>"$work/said"
-}
-# What the update could start runs, whether it kept the new image or went back. What is left (the firewall, the timers,
-# the note) restarts nothing: it is done, and nobody reads that a call put the update off.
-for case in 'update livekit -' 'nightly livekit -' 'update external-integrations -' 'nightly external-integrations -' \
-  'update external-integrations container_ok' 'nightly livekit wait_healthy'; do
-  read -r command part broken <<<"$case"
-  run_with "$command" "$part" "$broken" || fail "$case ended with an error: $(cat "$work/said")"
-  [[ -e $work/timers && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$(script_id)" ]] || fail "$case left the timers or the note: $(cat "$work/said")"
-  if grep -h 'A call is live\|postponed' "$work/said" "$DS_DIR/state/history.log"; then fail "$case speaks of a call"; fi
-done
-# What it could not start would restart a part: that waits for the end of the call.
-for case in 'update external-integrations required_up' 'update external-integrations optional_up' \
-  'update external-integrations container_ok stack_up' 'update livekit stack_up'; do
-  read -r command part broken <<<"$case"
-  if run_with "$command" "$part" "$broken"; then fail "$case: a start that failed counts as done"; fi
-  grep -q 'A call is live' "$work/said" || fail "$case ended otherwise than by the call: $(cat "$work/said")"
-  [[ ! -e $work/timers && ! -e $DS_DIR/state/script ]] || fail "$case: a start that failed is noted as done"
-done
-echo 'PASS: an update finishes what it has started when a call begins meanwhile; what it could not start waits for the end of the call'
-# A server on standby: the update stops again what it started with the rest, for nothing after it does.
-traffic_standby() { :; }
-traffic_hold() { : >"$work/held"; }
-run_with nightly external-integrations - || fail "an update on standby ended with an error: $(cat "$work/said")"
-[[ -e $work/held ]] || fail "an optional part's update left running what standby stops"
-echo 'PASS: on standby, an update of an optional part alone leaves LiveKit stopped'
-
-# ---- a call that begins while `distortion rollback` waits for the answer to its question
-confirm() { call=1; }
-# go_back 0|1: the command on a server that has a version to go back to, 1 with --now
-go_back() {
-  mkdir -p "$DS_DIR/snapshots"
-  : >"$DS_DIR/snapshots/pre-update-1.tar"
-  cp "$DS_DIR/state/images.env" "$DS_DIR/state/images.prev.env"
-  rm -f "$DS_DIR"/state/{history.log,quarantine}
-  (call=0 NOW=$1 broken=-; cmd_rollback) 2>"$work/said"
-}
-if go_back 0; then fail "going back cut off a call that began during the question"; fi
-grep -q 'A call is live' "$work/said" || fail "going back ended otherwise than by the call: $(cat "$work/said")"
-[[ -e $DS_DIR/state/images.prev.env && ! -e $DS_DIR/state/quarantine && ! -e $DS_DIR/state/history.log ]] ||
-  fail "going back was refused, yet something was changed"
-go_back 1 || fail "--now did not go back: $(cat "$work/said")"
-[[ ! -e $DS_DIR/state/images.prev.env && -s $DS_DIR/state/quarantine ]] || fail "--now did not go back"
-echo 'PASS: going back looks for a call again after its question and changes nothing when there is one; --now goes back'

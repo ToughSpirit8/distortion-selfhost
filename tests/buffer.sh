@@ -103,7 +103,7 @@ dir_mount() { printf '/'; }
 dir_free_kb() { printf '%s' "$T_FREE"; }
 source_is_mmc() { [[ $T_MMC == 1 ]]; }
 write_probe() { : >"$work/probed"; printf '%s' "$T_PROBE"; }
-livekit_busy() { [[ $T_BUSY == 1 ]]; }
+call_state() { if [[ $T_BUSY == 1 ]]; then printf live; else printf none; fi; }
 swarm_listens() { return 0; }
 lock_or_die() { :; }
 PIN_C=docker.io/toughspirit/distortion-buffer@sha256:cc
@@ -135,10 +135,9 @@ sleep() { :; }
 pull() { :; }
 container_ok() { [[ $1 != distortion-buffer || $T_BUFFER_OK == 1 ]]; }
 wait_healthy() { [[ $T_HEALTHY == 1 ]]; }
-unhealthy_list() { printf 'gateway'; }
-# The copy of the data an update makes, and going back to it: only that they happened.
+unhealthy_list() { if [[ $T_HEALTHY != 1 ]]; then printf 'gateway'; fi; }
+# The copy of the data an update makes: only that it happened.
 take_snapshot() { echo snapshot >>"$work/dc"; printf '%s' "$work/snap.tar"; }
-restore_snapshot() { echo restore >>"$work/dc"; }
 open_swarm_port() { :; }
 install_timer() { :; }
 install_self() { echo self >>"$work/dc"; }
@@ -155,6 +154,7 @@ running() {
   fi
   load_pins
   render_all
+  configuration_done
   mkdir -p "$DS_DIR/$BUFFER_DIR_NAME"
   rm -f "$work/dc" "$DS_DIR/state/history.log" "$DS_DIR/state/quarantine" "$DS_DIR/state/buffer-does-not-fit"
 }
@@ -496,9 +496,10 @@ buffer_offer 2>"$work/said"
 { said 'Nothing was changed.' && ! grep -q 'up -d' "$work/dc" 2>/dev/null; } || fail "without an image something was restarted: $(cat "$work/said")"
 echo 'PASS: a buffer that cannot be started, never becomes healthy or has no image leaves the install going, with the buffer off'
 
-# apply, an update after a script change, the installer run again: the pin goes, the setting stays for the next update.
+# apply, an update, the installer run again: the pin goes, the setting stays for the next update.
+start_again() { render_all; stack_up --remove-orphans; }
 running on; T_BUFFER_UP=0
-rewrite_configuration 2>"$work/said" || fail "a buffer that cannot be started stopped the configuration"
+start_again 2>"$work/said" || fail "a buffer that cannot be started stopped the configuration"
 [[ -z $PIN_BUFFER && $DISTORTION_BUFFER == on && $(compose_profiles) == tls ]] || fail "the pin of a buffer that cannot start was kept: $PIN_BUFFER"
 if gateway_points_at_buffer; then fail "the gateway is pointed at a buffer that could not be started"; fi
 [[ $(grep -c '^1|up -d --remove-orphans$' "$work/dc") == 2 && $(grep -c 'could not be started' "$DS_DIR/state/history.log") == 1 ]] ||
@@ -510,17 +511,17 @@ running on
 # What the service keeps (shares, .trash), and a file that is not its own: the folder may be a disk with other files.
 mkdir -p "$DS_DIR/$BUFFER_DIR_NAME/shares" "$DS_DIR/$BUFFER_DIR_NAME/.trash"
 : >"$DS_DIR/$BUFFER_DIR_NAME/shares/a-stream"; : >"$DS_DIR/$BUFFER_DIR_NAME/.trash/old"; : >"$DS_DIR/$BUFFER_DIR_NAME/not-the-buffers"
-rewrite_configuration 2>/dev/null
+start_again 2>/dev/null
 [[ $PIN_BUFFER == "$PIN_C" && -e $DS_DIR/$BUFFER_DIR_NAME/shares/a-stream ]] || fail "a buffer that starts lost its pin or its files"
 set_env_key DISTORTION_BUFFER off
-rewrite_configuration 2>/dev/null
+start_again 2>/dev/null
 [[ $(ls -A "$DS_DIR/$BUFFER_DIR_NAME") == not-the-buffers ]] ||
   fail "after it was turned off in .env: what the buffer held stays, or a file that is not its own went: $(ls -A "$DS_DIR/$BUFFER_DIR_NAME")"
 rm -f "$DS_DIR/$BUFFER_DIR_NAME/not-the-buffers"
 running on; T_REQUIRED_UP=0
-stopped rewrite_configuration
+stopped start_again
 [[ $STOPPED != 0 ]] || fail "the configuration went on although the server's own parts could not start"
-echo 'PASS: apply and a script change drop a buffer that cannot be started and carry on; what it held is deleted once it is off'
+echo 'PASS: apply and an update drop a buffer that cannot be started and carry on; what it held is deleted once it is off'
 
 # `buffer on`: it says so, and the server is as before.
 running off; T_BUFFER_UP=0
@@ -571,7 +572,7 @@ out=$( (buffer_on) 2>&1 ) || fail "'buffer on' beside an older gateway failed: $
 echo "PASS: 'buffer on' says why it refused, ends with the buffer off when it cannot be started, and run again changes the amount"
 
 # ---- the installer run again on an installed server
-running off
+running off; rm "$DS_DIR/state/script" # it is another script
 install_again 2>"$work/said" || fail "the installer run again stopped"
 [[ $(grep -c '^self$' "$work/dc") == 1 ]] || fail "the new script was not installed as the command"
 { said "Configuration written" && [[ $(grep -c 'configuration rewritten' "$DS_DIR/state/history.log") == 1 ]]; } || fail "the new script's configuration was not written"
@@ -606,24 +607,14 @@ printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$
 load_pins
 [[ -z $PIN_BUFFER && -z $PIN_CADDY && $PIN_GATEWAY == *sha256:aa ]] || fail "a pin the file does not name survived load_pins"
 if comp_enabled buffer; then fail "after the earlier pins came back, the profile is on without a pin"; fi
-# Going back: a buffer turned on since keeps the image it ran, unless that image failed here.
-declare -A ran=([buffer]=$PIN_C)
-keep_optional_pins ran 2>/dev/null
-[[ $PIN_BUFFER == *sha256:cc && $(cat "$DS_DIR/state/images.env") == *PIN_BUFFER=docker.io/toughspirit/distortion-buffer@sha256:cc* ]] ||
-  fail "the buffer lost its image in a rollback"
-printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:aa >"$DS_DIR/state/images.env"
-printf '%s\n' "$PIN_C" >"$DS_DIR/state/quarantine"
-load_pins
-keep_optional_pins ran 2>/dev/null
-[[ -z $PIN_BUFFER ]] || fail "an image that failed here came back in a rollback"
-[[ $(compose_profiles) == tls ]] || fail "the profile is on without a pin after a rollback"
-# An image that failed here is not started by the offer either.
+[[ $(compose_profiles) == tls ]] || fail "the profile is on without a pin"
+# An image that failed here is not started by the offer.
 running off
 printf '%s\n' "$PIN_C" >"$DS_DIR/state/quarantine"
 buffer_offer 2>"$work/said" || fail "an image that failed here stopped the install"
 { is_off && said 'The newest buffer image did not start on this server after an update' && ! grep -q 'up -d' "$work/dc" 2>/dev/null; } || fail "an image that failed here was started: $(cat "$work/said")"
 rm -f "$DS_DIR/state/quarantine" "$DS_DIR/state/history.log"
-echo 'PASS: a rollback cannot leave the profile on without a pin, and keeps a buffer that was turned on since'
+echo 'PASS: the profile is never on without a pin, and the offer leaves an image that failed here alone'
 
 # ---- `buffer off`
 running on
@@ -688,11 +679,11 @@ echo 'PASS: a settings file that cannot be written stays as it was, and the buff
 # ---- updates: the buffer's image is tried on its own
 # Only the buffer has a new image: no copy of the data, nothing else is stopped, and it is watched for a minute.
 running on; T_HUB=$PIN_D
-rm -f "$DS_DIR/state/images.prev.env"
+rm -rf "$DS_DIR/state/previous"
 do_update manual 2>"$work/said" || fail "an update of the buffer alone failed"
 { [[ $PIN_BUFFER == "$PIN_D" ]] && grep -qx "PIN_BUFFER=$PIN_D" "$DS_DIR/state/images.env" && grep -q 'updated buffer: dd$' "$DS_DIR/state/history.log"; } ||
   fail "the buffer's new image was not kept: $PIN_BUFFER"
-{ [[ $(grep -c -- '--no-deps buffer' "$work/dc") == 1 && ! -e $DS_DIR/state/images.prev.env ]] && ! grep -q 'snapshot\||stop' "$work/dc"; } ||
+{ [[ ! -e $DS_DIR/state/previous ]] && ! grep -q 'snapshot\||stop' "$work/dc"; } ||
   fail "an update of the buffer alone copied the data or stopped the server: $(cat "$work/dc")"
 do_update manual 2>"$work/said" || fail "an update with nothing new failed"
 said 'Nothing to update.' || fail "nothing new: $(cat "$work/said")"
@@ -725,34 +716,7 @@ do_update manual 2>"$work/said" || fail "a buffer that stays off made the update
 no_image
 do_update manual 2>"$work/said" || fail "an update that brings the buffer back failed"
 { [[ $PIN_BUFFER == "$PIN_D" ]] && gateway_points_at_buffer; } || fail "the buffer did not come back with a new image: $PIN_BUFFER"
-# The gateway and the buffer both have a new image, and the gateway's does not become healthy: everything goes back,
-# the buffer to the image it ran, and only the gateway's image is marked as failed.
-running on; T_HUB=$PIN_D T_HUB_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:bb T_HEALTHY=0
-if do_update manual 2>"$work/said"; then fail "an update whose gateway is not healthy counted as done"; fi
-{ [[ $PIN_GATEWAY == *sha256:aa && $PIN_BUFFER == "$PIN_C" ]] && grep -qx "PIN_BUFFER=$PIN_C" "$DS_DIR/state/images.env" && gateway_points_at_buffer &&
-  grep -qx restore "$work/dc" && grep -qxF "$T_HUB_GATEWAY" "$DS_DIR/state/quarantine" && ! grep -qxF "$PIN_D" "$DS_DIR/state/quarantine"; } ||
-  fail "going back after a failed update: $PIN_GATEWAY $PIN_BUFFER $(cat "$DS_DIR/state/quarantine")"
 echo 'PASS: a new buffer image is tried on its own: kept when it starts, taken back and skipped when it does not, and never the reason an update fails'
-
-# ---- `distortion rollback` on a server whose buffer was turned on after the last update
-# The earlier pins do not name the buffer: it keeps the image it runs, and the gateway stays pointed at it.
-turned_on_since() {
-  running on; T_HEALTHY=1
-  printf '%s\n' PIN_GATEWAY=docker.io/toughspirit/distortion-gateway@sha256:99 >"$DS_DIR/state/images.prev.env"
-}
-turned_on_since
-roll_back "$work/snap.tar" 2>"$work/said" || fail "going back failed"
-{ [[ $PIN_GATEWAY == *sha256:99 && $PIN_BUFFER == "$PIN_C" ]] && grep -qx "PIN_BUFFER=$PIN_C" "$DS_DIR/state/images.env" && gateway_points_at_buffer &&
-  [[ $(compose_profiles) == tls,buffer ]] && grep -q -- '--no-deps buffer' "$work/dc" && said 'Back on the previous version'; } ||
-  fail "going back lost a buffer that was turned on since: $PIN_GATEWAY $PIN_BUFFER"
-# Unless that image failed here: then the buffer is off until an update finds another, and the server goes back.
-turned_on_since
-printf '%s\n' "$PIN_C" >"$DS_DIR/state/quarantine"
-roll_back "$work/snap.tar" 2>"$work/said" || fail "going back without a buffer image failed"
-{ [[ $PIN_GATEWAY == *sha256:99 && -z $PIN_BUFFER && $DISTORTION_BUFFER == on && $(compose_profiles) == tls ]] && ! gateway_points_at_buffer &&
-  said 'buffer has no image to go back to' && ! grep -q -- '--no-deps buffer' "$work/dc"; } || fail "going back with a buffer image that failed here: $PIN_BUFFER $(cat "$work/said")"
-rm -f "$DS_DIR/state/quarantine" "$DS_DIR/state/history.log" "$DS_DIR/state/images.prev.env"
-echo 'PASS: going back keeps a buffer that was turned on since, or leaves it off when its image failed here'
 
 # ---- the nightly check
 running on

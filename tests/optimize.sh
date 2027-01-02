@@ -36,6 +36,8 @@ CURL
 chmod +x "$work/bin/curl"
 OPTIMIZER_SHA256=$(sha256sum "$TEST_OPTIMIZER" | cut -d' ' -f1)
 # This goes through main's optimize dispatch, with no TTY, Docker or app settings.
+# shellcheck disable=SC2034 # main reads it
+SCRIPT_FILE="$repo/install.sh"
 main optimize --dry-run --timezone UTC
 printf '%s\n' --dry-run --timezone UTC > "$work/expected"
 cmp "$work/expected" "$TEST_ARGS"

@@ -65,12 +65,14 @@ remove_timers() {
   step "Timers"
   command -v systemctl >/dev/null 2>&1 || { ok "No systemd here"; return 0; }
   local u
-  for u in nightly ipwatch traffic; do
+  systemctl disable distortion-resume.service >/dev/null 2>&1 || true
+  for u in nightly ipwatch traffic resume; do
     systemctl disable --now "distortion-$u.timer" >/dev/null 2>&1 || true
     systemctl stop "distortion-$u.service" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/distortion-$u.service" "/etc/systemd/system/distortion-$u.timer"
   done
   systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed "distortion-*" >/dev/null 2>&1 || true
   ok "Timers removed"
 }
 
@@ -86,11 +88,10 @@ remove_docker() {
   } 2>/dev/null | sort -u)
   # The images are noted before the containers go: what they ran, and what the pins name.
   for img in $ids; do images+=("$(docker inspect -f '{{.Image}}' "$img" 2>/dev/null || true)"); done
-  if [[ -f $DS_DIR/state/images.env ]]; then
-    while IFS= read -r line; do
-      if [[ $line =~ ^PIN_[A-Z0-9_]+=(.+)$ ]]; then images+=("${BASH_REMATCH[1]}"); fi
-    done <"$DS_DIR/state/images.env"
-  fi
+  # state/previous holds the pins of the version before the last update.
+  while IFS= read -r line; do
+    if [[ $line =~ ^PIN_[A-Z0-9_]+=(.+)$ ]]; then images+=("${BASH_REMATCH[1]}"); fi
+  done < <(cat "$DS_DIR/state/images.env" "$DS_DIR/state/previous/images.env" 2>/dev/null)
   # shellcheck disable=SC2086 # one id per word
   if [[ -n $ids ]]; then docker rm -f -v $ids >/dev/null 2>&1 || true; fi
   ids=$(docker network ls -q --filter "label=$PROJECT_LABEL" 2>/dev/null || true)

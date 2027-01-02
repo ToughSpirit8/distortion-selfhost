@@ -2,10 +2,9 @@
 
 Run your own Distortion server (voice, video and end-to-end encrypted chat) on one Linux machine with a single command. It keeps itself updated.
 
-> **Status: preview.** Only development builds are published so far. To try them, add `DS_TAG=develop`:
+> **Status: preview.** Things still change between versions. For a test server that follows development builds every
+> night, add `DS_TAG=develop`:
 > `curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo DS_TAG=develop bash`.
-> Such a test server follows development builds every night. Without `DS_TAG`, the installer stops with
-> "… is not published on Docker Hub yet" until the first release, and keeps your answers for the next run.
 
 ## Install
 
@@ -134,14 +133,18 @@ Your hosting provider's own firewall is outside the server, so the script handle
 
 Each night at the time you chose, the server:
 
-0. **Updates this script** when GitHub has a different version that passes a syntax check, then carries on with the new one. After the copy of the data it rewrites the configuration and restarts what changed, as `distortion apply` would; LiveKit and Caddy are started again when their file in `config/` is another one. New settings reach every server this way, without anyone logging in. Set `DISTORTION_SELF_UPDATE=false` in `/opt/distortion/.env` to turn it off. `distortion update` does the same.
-1. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night. The same holds for a call that starts later in the run: nothing is restarted while it lasts.
-2. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
-3. **Checks Docker Hub** for each part of Distortion. The gateway (which the key holder also runs), p2p and the buffer (where buffered streaming is on) follow their `:main` tag. The script itself names the chat relay, LiveKit and Caddy by version and digest, so they move with the script.
-4. **If a part has a new image:** it downloads it first, copies the data again, starts it together with the script's configuration for it, and checks every service.
-5. **If the new version isn't healthy within 5 minutes:** it puts back the previous images and the data from just before the update, and skips that image from then on. It installs the next image that is published.
+1. **Asks for the script that servers follow:** the one that the tag `servers` of this repository names. If it is another one than the server has, that one takes over the run. Set `DISTORTION_SELF_UPDATE=false` in `/opt/distortion/.env` to keep the script you have.
+2. **Waits until no call is live**, for up to 2 hours. If a call is still going after that, it tries again the next night. The same holds for a call that starts later in the run: nothing is restarted while it lasts.
+3. **Copies the data** to `/opt/distortion/snapshots/`. This takes a few seconds of downtime, and the last 7 copies are kept.
+4. **Starts what a newer script brings:** its configuration, together with the chat relay, LiveKit and Caddy, which it names by version and digest. New settings reach every server this way, without anyone logging in.
+5. **Checks Docker Hub** for the other parts: the gateway (which the key holder also runs), p2p, external-integrations and the buffer (where buffered streaming is on) follow their `:main` tag. New images are downloaded first and started after another copy of the data.
+6. **Checks every part after each of these two changes.** When one that worked before isn't healthy within 5 minutes, everything from before the change comes back: the images, the configuration, the `distortion` command, and the data from just before it. That script or image is skipped from then on, and the next one that is published is installed. A part that was already down before doesn't count.
 
-The server runs every image pinned by its digest, so nothing changes between updates. You can see the pins with `distortion status`.
+`distortion update` does the same at once, without the nightly copy. A run that is cut off, by a reboot for example, is ended by the next one or when the server starts again: the server never stays halfway.
+
+The server runs every image pinned by its digest, so nothing changes between updates. You can see the pins with `distortion status`. What ran before the last update is kept in `/opt/distortion/state/previous/`, and `distortion rollback` goes back to it.
+
+`main` may be ahead of the tag `servers`. Every change is [tested on real Ubuntu servers](.github/workflows/server.yml) first, and a person moves the tag.
 
 ### The desktop client download
 
@@ -211,7 +214,7 @@ There is nothing to set for the number of streams, their bitrate or how far back
 
 An [unattended install](#unattended-install) (`--yes`) turns the feature on with the proposed amount where the server qualifies, unless you set `BUFFER=off`.
 
-**A server that is already installed gets the feature by running the install command again.** It replaces the `distortion` command with the new script, writes that script's configuration and restarts what changed, and then makes the same offer if buffered streaming is off. It asks nothing else, changes no image and keeps every setting; where buffered streaming is already on, it leaves it alone. It refuses while a call is live unless you add `--now`. Running it twice is safe.
+**A server that is already installed gets the feature by running the install command again.** It replaces the `distortion` command with the new script, writes that script's configuration, starts the versions of the chat relay, LiveKit and Caddy that it names, and then makes the same offer if buffered streaming is off. It asks nothing else, leaves Distortion's own images as they are and keeps every setting; where buffered streaming is already on, it leaves it alone. It refuses while a call is live unless you add `--now`. Running it twice is safe.
 
 Nothing about the buffer ever stops an install, an update or a rollback: the buffer is started on its own, after everything else, and one that doesn't start is turned off again with a warning.
 
@@ -288,7 +291,7 @@ After installing, run these as root (`sudo`):
 | `distortion status` | What is running, image versions, the next nightly run, recent events |
 | `distortion check` | Whether an update is available |
 | `distortion update` | Update now. If a call is live, it refuses unless you add `--now` |
-| `distortion rollback` | Go back to the version before the last update, with its data. If a call is live, it refuses unless you add `--now` |
+| `distortion rollback` | Go back to the version before the last update: its images, its configuration and its `distortion` command, and the data from just before it where the update copied the data. What is left behind is skipped from then on. It asks first, unless you add `--yes`. If a call is live, it refuses unless you add `--now` |
 | `distortion backup` | Copy the data now (a few seconds of downtime) |
 | `distortion export-keys` | A password-protected copy of the server's keys, to keep on another computer |
 | `distortion tune` | Show and apply the server-wide network settings for calls, and offer the full server baseline |
@@ -296,9 +299,9 @@ After installing, run these as root (`sudo`):
 | `distortion autoupdate on` / `off` / `time 04:30 Europe/Berlin` | Turn automatic updates on or off, or change the nightly time. Backups keep running either way |
 | `distortion buffer on` / `off` / `status` | Buffered streaming: check the server and turn it on or change how much disk it may use, turn it off, or show it (see above) |
 | `distortion traffic status` / `set` / `off` | Traffic limits: show what was used and what holds now, ask for the limits again, or remove them (see above) |
-| `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed. If a call is live, it refuses unless you add `--now` |
-| `distortion self-update` | Get the newest version of this script, then run `distortion apply` (the nightly run and `distortion update` do this on their own) |
-| `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name. To remove everything, see [Uninstall](#uninstall) |
+| `distortion apply` | Rewrite the configuration from `/opt/distortion/.env` and restart what changed. If a part that worked before doesn't work with it, the configuration of before comes back; `.env` stays as you wrote it. If a call is live, it refuses unless you add `--now` |
+| `distortion self-update` | Get the script that servers follow now, with its configuration (the nightly run and `distortion update` do this on their own) |
+| `distortion uninstall` | Remove Distortion. Your data is kept unless you confirm by typing the gateway name; with `--yes` it asks nothing and keeps the data. To remove everything, see [Uninstall](#uninstall) |
 
 If an installation stops halfway, run the install command again. It continues where it stopped and doesn't ask everything again. On a server that is fully installed, the install command brings it up to the newest script instead: it replaces the `distortion` command, writes the new configuration, restarts what changed, and offers [buffered streaming](#buffered-streaming-optional) where it is off and [traffic limits](#traffic-limits-optional) where it has not asked before.
 
@@ -397,13 +400,13 @@ curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/re
 | `/opt/distortion/data/` | Accounts, messages, files |
 | `/opt/distortion/data/buffer/` | Buffered streaming: the encrypted pieces of the streams that run. A stream's pieces go when it ends, and everything at every start; never backed up |
 | `/opt/distortion/snapshots/` | Nightly and pre-update copies of the data |
-| `/opt/distortion/state/` | Image pins, the script whose configuration runs (`script`), update history (`history.log`), skipped images, the traffic counted so far, the firewall rules the installer added (`firewall`) |
+| `/opt/distortion/state/` | Image pins, the script whose configuration runs (`script`), what ran before the last update (`previous/`), update history (`history.log`), skipped images and scripts (`quarantine`), the traffic counted so far, the firewall rules the installer added (`firewall`) |
 | `/opt/distortion/traffic/` | Traffic limits: what holds now and what was counted, for the gateway and the release service to read |
 | `/opt/distortion/compose.yml`, `config/` | Generated by the script; your changes are replaced |
 
 ## Troubleshooting
 
-- **"… is not published on Docker Hub yet"**: see Status above. Your answers are saved in `/opt/distortion/.env`.
+- **"… is not published on Docker Hub yet"**: Docker Hub didn't answer, or has no image with the tag in `DS_TAG`. Your answers are saved in `/opt/distortion/.env`; run the install command again.
 - **Certificates fail**: check that all three names point at the server, that port 80 is open, and that no CDN proxy sits in front of them.
 - **Calls connect but there is no sound**: the UDP ports are closed in your provider's firewall.
 - **The server is behind a home router**: forward every port in the table above to the server, using the same port numbers.

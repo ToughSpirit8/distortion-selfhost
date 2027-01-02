@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034,SC2329 # settings and stand-ins the loaded script reads
-# The part external-integrations on a server that an older script set up, where it was called gifs: its image, its pin,
-# and the change of the container's name.
+# The part external-integrations on a server that an older script set up, where it was called gifs: its image, its pin
+# and its service.
 # Run in a disposable Linux container with Bash/coreutils; nothing is read from or written to the host:
 #   docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash /repo/tests/integrations.sh
 set -Eeuo pipefail
@@ -17,8 +17,6 @@ DS_DIR="$work/ds"
 mkdir -p "$DS_DIR/state"
 GATEWAY_DOMAIN=gateway.example.org LIVEKIT_DOMAIN=livekit.example.org TURN_DOMAIN=turn.example.org
 NEW=docker.io/toughspirit/distortion-external-integrations OLD=docker.io/toughspirit/distortion-gifs
-: >"$work/docker"
-docker() { echo "$*" >>"$work/docker"; }
 
 # ---- the image
 [[ $(comp_ref external-integrations) == "$NEW:main" ]] || fail "a new server's image: $(comp_ref external-integrations)"
@@ -47,19 +45,12 @@ pins[external-integrations]=""; write_pins pins; load_pins
 if comp_enabled external-integrations; then fail "a part turned off comes back through the old pin"; fi
 echo 'PASS: the pin of the older script is read, written under the new name, and gone when the part is off'
 
-# ---- the container
+# ---- the service
 printf 'PIN_GATEWAY=g@sha256:1\nPIN_GIFS=%s@sha256:2\n' "$OLD" >"$DS_DIR/state/images.env"; load_pins
-printf 'services:\n  gifs:\n    container_name: distortion-gifs\n' >"$DS_DIR/compose.yml"
-stop_writers
-grep -q '^stop -t 30 distortion-gifs$' "$work/docker" || fail "the old container is not stopped"
-grep -q '^rm -f distortion-gifs$' "$work/docker" || fail "the old container is not removed"
-grep -q ' stop gateway .*external-integrations' "$work/docker" || fail "the writers are not stopped by the new name"
+render_all
 grep -qx '    container_name: distortion-external-integrations' "$DS_DIR/compose.yml" || fail "compose.yml is not written again"
 grep -q 'Gifs__ServiceUrl: http://external-integrations:8098' "$DS_DIR/compose.yml" || fail "the gateway is not pointed at the part"
 # shellcheck disable=SC2016 # compose's own variables
 grep -qF 'image: ${PIN_EXTERNAL_INTEGRATIONS:-${PIN_GIFS:-none}}' "$DS_DIR/compose.yml" || fail "the image before the first update"
 grep -q "$DS_DIR/data/gateway/gifs:/data" "$DS_DIR/compose.yml" || fail "the libraries' folder changed"
-: >"$work/docker"; stop_writers
-! grep -q distortion-gifs "$work/docker" || fail "a second run looks for the old container again"
-echo 'PASS: the container by the old name goes once, before a copy of the data, and its folder stays'
-cp "$DS_DIR/compose.yml" "${OUT:-$work}/compose.yml"
+echo 'PASS: the service has the new name, the older image until the first update, and the same folder'

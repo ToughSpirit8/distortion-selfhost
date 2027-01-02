@@ -19,17 +19,18 @@
 #   (buffered streaming) is optional and runs only where the owner turned it on
 #   evoluhq/relay, livekit/livekit-server, livekit/caddyl4: see comp_default
 # The server runs each one pinned by digest (/opt/distortion/state/images.env). A systemd timer runs
-# `distortion nightly` at the owner's time: when no call is live it backs up the data (a cold copy, a few
-# seconds of downtime), and when a tag or this script names a new digest it pulls it, restarts, checks health, and on
-# failure puts the previous images and the data copy back and skips that digest from then on.
+# `distortion nightly` at the owner's time. When no call is live it backs up the data (a cold copy, a few seconds of
+# downtime). Then it takes the script that the tag `servers` of this repository names (SCRIPT_URL), and the images that
+# are new; each of the two is started and judged by its health, and on failure what ran before comes back, with the
+# data of before, and that version is skipped from then on ("the way back" below).
 #
 # The whole script is inside functions called from the last line, so a partial download runs nothing.
 
 set -Eeuo pipefail
 
+SCRIPT_VERSION="2027-01-02.1"
 # The tag `servers` says which commit servers run; `main` may be ahead of it. A script older than the tag's first one
-# takes install.sh from `main`, and that one then asks the tag.
-SCRIPT_VERSION="2026-12-31.1"
+# takes install.sh from `main`, and that one then asks the tag (run by itself, follow_script; from a pipe, run_released).
 SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh"
 OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
@@ -37,6 +38,10 @@ DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
 DS_IMAGE_BASE="${DS_IMAGE_BASE:-docker.io/toughspirit}"
 DS_TAG="${DS_TAG:-main}"
+# The seconds a new version has to become healthy before the one before it comes back, and the seconds the nightly run
+# waits for the end of a call, before its backup and before its update together (systemd stops it after four hours).
+HEALTH_SECONDS=300
+IDLE_SECONDS=7200
 # file_sum file -> its SHA-256
 file_sum() { sha256sum <"$1" | cut -d' ' -f1; }
 # The file this script was read from, empty under curl|bash, and its sum. The sum is taken at the start: a newer script
@@ -51,8 +56,8 @@ COMPONENTS=(gateway chat-relay p2p external-integrations livekit caddy buffer)
 # Parts a server works without. One that cannot be found, downloaded or started warns and stays off: it never stops
 # an install, an update or a rollback, and it does not count for the server's health.
 OPTIONAL=(buffer external-integrations)
-# Containers that write data: stopped for a cold copy of it.
-WRITERS=(gateway chat-relay p2p external-integrations keyholder)
+# Containers that write data: stopped for a cold copy of it. An earlier script called external-integrations gifs.
+WRITERS=(gateway chat-relay p2p external-integrations gifs keyholder)
 
 ASSUME_YES=0
 HAVE_TTY=0
@@ -179,6 +184,12 @@ confirm() {
   done
 }
 
+# agree "Question" -> status: for what a plain Enter must not do. --yes answers yes.
+agree() {
+  if [[ $ASSUME_YES == 1 ]]; then say "  $1 yes"; return 0; fi
+  confirm "$1" n
+}
+
 # choose "Question" default_number "option 1" "option 2" … -> REPLY (number)
 choose() {
   local prompt=$1 def=$2 i; shift 2
@@ -288,6 +299,14 @@ comp_ref() {
   if [[ $default == *@* && $(image_repo "$v") == "$(image_repo "$default")" ]]; then v=""; fi
   printf '%s' "${v:-$default}"
 }
+# comp_named component -> 0 when its image is named by digest, in this script or in .env: of the parts every server runs
+# such a one starts together with the configuration (bring_configuration).
+comp_named() { [[ $(comp_ref "$1") == *@* ]]; }
+# comp_follows component -> 0 when its new images come by themselves (do_update)
+comp_follows() {
+  if comp_optional "$1"; then own_configuration; return; fi
+  if comp_named "$1"; then return 1; fi
+}
 # env_drop_images: the lines of .env that name an image and do not count (comp_ref) go, so that the file says what holds.
 env_drop_images() {
   local c v gone=""
@@ -338,7 +357,6 @@ required_components() {
   local c
   for c in "${COMPONENTS[@]}"; do if comp_enabled "$c" && ! comp_optional "$c"; then printf '%s\n' "$c"; fi; done
 }
-enabled_writers() { local c; for c in "${WRITERS[@]}"; do if comp_enabled "$c"; then printf '%s\n' "$c"; fi; done; }
 
 # remote_digest docker.io/ns/name:tag -> sha256:… (a HEAD request: Docker Hub does not count it against pull limits)
 remote_digest() {
@@ -364,6 +382,8 @@ pull() {
   done
   return 1
 }
+# have_image image -> 0 when Docker has it, downloaded now if need be
+have_image() { docker image inspect "$1" >/dev/null 2>&1 || pull "$1"; }
 
 # target_pin component -> repo@sha256:… the component's tag points at now, or the digest it is named by
 target_pin() {
@@ -372,10 +392,13 @@ target_pin() {
   repo=$(image_repo "$ref")
   if [[ $ref == *@* ]]; then printf '%s@%s' "$repo" "${ref#*@}"; return; fi
   if digest=$(remote_digest "$ref"); then printf '%s@%s' "$repo" "$digest"; return; fi
-  # Not Docker Hub, or the registry API failed: ask Docker, which pulls.
+  # Not Docker Hub, or the registry API failed: ask Docker, which pulls. It names Docker Hub's images without their
+  # registry.
   pull "$ref" || return 1
-  docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null |
-    grep -m1 -E "^${repo//./\\.}@sha256:[0-9a-f]{64}$" || return 1
+  digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null |
+    awk -F@ -v full="$repo" -v short="${repo#docker.io/}" '($1 == full || $1 == short) && !found {print $2; found = 1}')
+  [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s@%s' "$repo" "$digest"
 }
 
 # Like set_env_key: images.env is replaced only by a new file that was written in full. 1, with the file as it was,
@@ -392,7 +415,10 @@ write_pins() { # name of an associative array: component -> pin
     return 1
   fi
 }
+# pin_in file component -> the image that a file of pins names for it
+pin_in() { sed -n "s/^PIN_$(comp_var "$2")=//p" "$1" | tail -n 1; }
 
+# What failed on this server is skipped: an image by its digest, a script as `script <sum of its file>`.
 quarantined() { grep -qxF "$1" "$DS_DIR/state/quarantine" 2>/dev/null; }
 
 # ================================================================ docker compose
@@ -421,16 +447,23 @@ dc() {
 
 # Starting is done in two steps, so that an optional part can never stop the parts every server runs.
 # required_up [options]: `docker compose up -d` with the optional parts' profiles off. An optional part that runs is
-# left as it is.
-required_up() { retire_gifs; DS_SKIP_OPTIONAL=1 dc up -d "$@"; }
-# retire_gifs: a compose.yml that an older script wrote still has the part external-integrations under its name before
-# 2026-12-30, gifs. That container is stopped and removed (its files are in data/gateway/gifs and stay) and the
-# configuration is written again, so that commands by the new name find it and two never write the same files.
-retire_gifs() {
-  grep -qx '    container_name: distortion-gifs' "$DS_DIR/compose.yml" 2>/dev/null || return 0
-  docker stop -t 30 distortion-gifs >/dev/null 2>&1 || true
-  docker rm -f distortion-gifs >/dev/null 2>&1 || true
-  render_all
+# left as it is. A server on standby (its month's traffic limit is reached) keeps LiveKit and distortion-p2p stopped,
+# whatever started them.
+# Compose gives up at a part that it cannot create or start. Then each one is started on its own after a moment, so that
+# it keeps no other down. 1 when one could not be, with their names in REQUIRED_FAILED: what is there of such a part is
+# its container of before.
+REQUIRED_FAILED=()
+required_up() {
+  local c
+  REQUIRED_FAILED=()
+  if ! DS_SKIP_OPTIONAL=1 dc up -d "$@"; then
+    sleep 5
+    for c in $(required_components) keyholder; do
+      DS_SKIP_OPTIONAL=1 dc up -d --no-deps "$c" || REQUIRED_FAILED+=("$c")
+    done
+  fi
+  if traffic_standby; then traffic_hold; fi
+  ((${#REQUIRED_FAILED[@]} == 0))
 }
 # optional_up: each optional part that can run is created and started on its own. 1 when one could not be, with
 # their names in OPTIONAL_FAILED; nothing else is changed. A part that fails is tried once more after 5 s: one busy
@@ -467,31 +500,35 @@ optional_drop() {
   required_up --remove-orphans >/dev/null 2>&1 || true
 }
 # stack_up [options]: both steps. Its status is that of the parts every server runs; an optional part that fails is
-# dropped, with a warning, and never changes it.
+# dropped, with a warning, and never changes it. Under another script's configuration the optional parts are started
+# as their containers are (own_configuration).
 stack_up() {
+  local c
   required_up "$@" || return 1
-  if ! optional_up; then optional_drop "${OPTIONAL_FAILED[@]}"; fi
+  if ! own_configuration; then
+    for c in "${OPTIONAL[@]}"; do docker start "distortion-$c" >/dev/null 2>&1 || true; done
+  elif ! optional_up; then
+    optional_drop "${OPTIONAL_FAILED[@]}"
+  fi
   buffer_tidy
-  # A server on standby (its month's traffic limit is reached) keeps LiveKit, distortion-p2p and the buffer stopped,
-  # whatever started them: an update, `distortion apply`, a rollback.
   if traffic_standby; then traffic_hold; fi
 }
-# start_configuration: everything is started with the configuration that this run has written. CONFIGURATION_RUNS is 1
-# when that has succeeded: from then on nothing of it is left that restarts a part.
-CONFIGURATION_RUNS=0
-start_configuration() {
-  CONFIGURATION_RUNS=0
-  if stack_up --remove-orphans >/dev/null 2>&1; then CONFIGURATION_RUNS=1; fi
-}
 
+# container_ok name -> 0 when it works. A container with a health check of its own works once that says so, another
+# one once it has run for ten seconds: Docker starts one that ends at once again and again, and between two tries it
+# looks alive.
 container_ok() {
-  local st
-  st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null) || return 1
-  [[ $st == "running healthy" || $st == "running none" ]]
+  case $(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null) in
+    'running healthy') return 0 ;;
+    'running none') container_up "$1" ;;
+    *) return 1 ;;
+  esac
 }
-
-# The key holder is unhealthy by design until the owner has registered and it has enrolled: it counts while running.
-keyholder_running() { [[ $(docker inspect -f '{{.State.Status}}' distortion-keyholder 2>/dev/null) == running ]]; }
+container_up() {
+  local started
+  started=$(docker inspect -f '{{if eq .State.Status "running"}}{{.State.StartedAt}}{{end}}' "$1" 2>/dev/null) || return 1
+  [[ -n $started ]] && started=$(date -d "$started" +%s) && (($(date +%s) - started >= 10))
+}
 
 # keyholder_state -> one line on the key holder (its health check answers healthy once it has enrolled)
 keyholder_state() {
@@ -503,46 +540,46 @@ keyholder_state() {
   else printf 'setting itself up (docker logs distortion-keyholder if this lasts)'; fi
 }
 
-# What standby stops on purpose (traffic_held) does not count: an update on a server in standby must not roll back
-# because LiveKit is down.
-stack_healthy() {
-  local c
-  while IFS= read -r c; do
-    if traffic_held "$c"; then continue; fi
-    container_ok "distortion-$c" || return 1
-  done < <(required_components)
-  keyholder_running || return 1
-  curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1 || return 1
-  if traffic_held livekit; then return 0; fi
-  curl -fsS --max-time 5 http://127.0.0.1:7880/ >/dev/null 2>&1 || return 1
+# part_ok part -> 0 when it works: it was started as it is written (required_up), its container, and the port behind it
+# where the host can ask. What standby stops on purpose (traffic_held) does not count: an update on a server in standby
+# must not go back because LiveKit is down. The key holder is unhealthy by design until the owner has registered and it
+# has enrolled: it counts while it runs.
+part_ok() {
+  if traffic_held "$1"; then return 0; fi
+  if [[ " ${REQUIRED_FAILED[*]:-} " == *" $1 "* ]]; then return 1; fi
+  case $1 in
+    keyholder) container_up distortion-keyholder ;;
+    gateway) container_ok distortion-gateway && curl -fsS --max-time 5 http://127.0.0.1:8082/readyz >/dev/null 2>&1 ;;
+    livekit) container_ok distortion-livekit && curl -fsS --max-time 5 http://127.0.0.1:7880/ >/dev/null 2>&1 ;;
+    *) container_ok "distortion-$1" ;;
+  esac
 }
-
-wait_healthy() {
-  local limit=${1:-300} t
-  for ((t = 0; t < limit; t += 5)); do
-    if stack_healthy; then return 0; fi
-    sleep 5
-  done
-  return 1
-}
-
+# unhealthy_list -> the parts every server needs that do not work now
 unhealthy_list() {
   local c out=()
-  while IFS= read -r c; do
-    if traffic_held "$c"; then continue; fi
-    container_ok "distortion-$c" || out+=("$c")
-  done < <(required_components)
-  keyholder_running || out+=(keyholder)
+  for c in $(required_components) keyholder; do part_ok "$c" || out+=("$c"); done
   printf '%s' "${out[*]:-}"
 }
+stack_healthy() { [[ -z $(unhealthy_list) ]]; }
+
+# wait_until seconds command… -> 0 as soon as the command succeeds (tried every 5 s), 1 when it has not by then
+wait_until() {
+  local end=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    if ((SECONDS >= end)); then return 1; fi
+    sleep 5
+  done
+}
+wait_healthy() { wait_until "${1:-$HEALTH_SECONDS}" stack_healthy; }
 
 # ================================================================ calls
 
 b64url() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
 
-# livekit_busy -> 0 when a room has someone in it. Asks LiveKit's RoomService with a 60-second token, made with the
-# keys the running LiveKit was started with: .env may have been edited since.
-livekit_busy() {
+# livekit_rooms -> LiveKit's rooms, as JSON; 1 without an answer. Asks its RoomService with a 60-second token, made with
+# the keys the running LiveKit was started with: .env may have been edited since.
+livekit_rooms() {
   command -v openssl >/dev/null || return 1
   local keys key secret now hdr pl sig out
   keys=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' distortion-livekit 2>/dev/null | sed -n 's/^LIVEKIT_KEYS=//p') || keys=""
@@ -553,17 +590,54 @@ livekit_busy() {
   sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -hmac "$secret" -binary | b64url)
   out=$(curl -fsS --max-time 5 -H "Authorization: Bearer $hdr.$pl.$sig" -H 'Content-Type: application/json' \
     -d '{}' http://127.0.0.1:7880/twirp/livekit.RoomService/ListRooms 2>/dev/null) || return 1
-  grep -Eq '"num_?[pP]articipants": *[1-9]' <<<"$out"
+  [[ $out == '{'*'}' ]] && printf '%s' "$out"
+}
+# call_state -> live: a room has someone in it; none; unknown: LiveKit runs and gives no answer, three times. Without a
+# LiveKit that runs there is no call.
+call_state() {
+  local ids rooms try
+  ids=$(docker ps -q --filter 'name=^distortion-livekit$' --filter status=running 2>/dev/null) || { printf unknown; return 0; }
+  if [[ -z $ids ]]; then printf none; return 0; fi
+  for try in 1 2 3; do
+    if rooms=$(livekit_rooms); then
+      if grep -Eq '"num_?[pP]articipants": *[1-9]' <<<"$rooms"; then printf live; else printf none; fi
+      return 0
+    fi
+    if ((try < 3)); then sleep 2; fi
+  done
+  printf unknown
 }
 
-# wait_idle minutes -> 0 when no call is live (checks every 10 minutes)
+# no_call: a command that restarts something ends here, and says why, while a call is live (REFUSAL: what it says) or
+# while LiveKit does not say whether one is. --now goes on in both cases.
+REFUSAL=""
+no_call() {
+  if [[ $NOW == 1 ]]; then return 0; fi
+  case $(call_state) in
+    none) ;;
+    live) die "$REFUSAL" ;;
+    *) die "LiveKit does not answer, so nobody knows whether a call is live (docker logs distortion-livekit). Nothing was changed; --now goes on anyway." ;;
+  esac
+}
+
+# wait_idle end -> 0 once no call is live, 1 when one still is at `end` (a value of SECONDS). Looks every 10 minutes.
+# Without an answer it waits as for a call; when none has come by then, LiveKit itself needs the restart, and the whole
+# run goes on as with --now.
 wait_idle() {
-  local limit=$1 waited=0
-  while livekit_busy; do
-    if ((waited >= limit)); then return 1; fi
-    say "  A call is live; checking again in 10 minutes."
-    sleep 600
-    waited=$((waited + 10))
+  local state left
+  while [[ $NOW == 0 ]]; do
+    state=$(call_state)
+    if [[ $state == none ]]; then return 0; fi
+    left=$(($1 - SECONDS))
+    if ((left > 0)); then
+      say "  A call is live, or LiveKit does not answer; looking again in 10 minutes."
+      sleep $((left < 600 ? left : 600))
+    elif [[ $state == live ]]; then
+      return 1
+    else
+      history_log "LiveKit has not answered for 2 hours; the nightly run goes on"
+      NOW=1
+    fi
   done
 }
 
@@ -586,27 +660,247 @@ take_snapshot() { # kind keep -> path on stdout; the writers must be stopped
   # Called inside $( ), where set -e does not apply: every step checks itself.
   tar -C "$DS_DIR" -cf "$f.part" "${dirs[@]}" || { rm -f -- "$f.part"; warn "Copying the data failed."; return 1; }
   mv "$f.part" "$f" || return 1
-  # Keep the newest $keep of this kind.
+  # Keep the newest $keep of this kind, and the one `distortion rollback` goes back to.
   find "$DS_DIR/snapshots" -maxdepth 1 -name "$kind-*.tar" -printf '%T@ %f\n' | sort -rn | cut -d' ' -f2- | tail -n +$((keep + 1)) |
-    while IFS= read -r old; do rm -f -- "$DS_DIR/snapshots/$old"; done
+    while IFS= read -r old; do
+      if [[ $DS_DIR/snapshots/$old != "$(cat "$DS_DIR/state/previous/data" 2>/dev/null)" ]]; then rm -f -- "$DS_DIR/snapshots/$old"; fi
+    done
   printf '%s' "$f"
 }
 
+# restore_snapshot file -> 1, with the data as it is, when the file cannot be read to its end; 2 when the data was only
+# put back in part (a full disk)
 restore_snapshot() {
   local f=$1 d
-  [[ -s $f ]] || die "The data copy $f is missing; nothing was restored."
-  tar -tf "$f" >/dev/null || die "The data copy $f is damaged; nothing was restored."
+  tar -tf "$f" >/dev/null 2>&1 || return 1
   for d in "${SNAP_DIRS[@]}"; do rm -rf -- "${DS_DIR:?}/$d"; done
-  tar -C "$DS_DIR" -xpf "$f"
+  tar -C "$DS_DIR" -xpf "$f" || return 2
 }
 
+# stop_writers: for a cold copy the containers that write data are stopped. By name, whichever script made them, and
+# noted before (state/stopped), so that they run again whatever happens to this run (start_stopped).
 stop_writers() {
-  local list
-  retire_gifs
-  mapfile -t list < <(enabled_writers)
-  dc stop "${list[@]}" >/dev/null 2>&1 || true
+  local c names=()
+  for c in "${WRITERS[@]}"; do
+    if [[ $(docker inspect -f '{{.State.Running}}' "distortion-$c" 2>/dev/null) == true ]]; then names+=("distortion-$c"); fi
+  done
+  ((${#names[@]} > 0)) || return 0
+  printf '%s\n' "${names[@]}" >"$DS_DIR/state/stopped" || return 1
+  docker stop "${names[@]}" >/dev/null 2>&1
+}
+start_stopped() {
+  local names=()
+  [[ -f $DS_DIR/state/stopped ]] || return 0
+  mapfile -t names <"$DS_DIR/state/stopped"
+  docker start "${names[@]}" >/dev/null 2>&1 || true
+  rm -f -- "$DS_DIR/state/stopped"
 }
 
+# ================================================================ the way back
+
+# Every change of what runs (this script's configuration with the versions it names, or new images) is a trial.
+# state/trial keeps what ran before: the distortion command, compose.yml, config/, the image pins and the name of the
+# data's copy. While that folder is there the change is not finished.
+#   It runs well: the folder becomes state/previous, for `distortion rollback` (keep_trial).
+#   It does not: what the folder keeps runs again, and that version is skipped from then on (condemn, go_back).
+#   The run is cut off: whoever comes next ends it. That is the run's own last step (on_exit), the script that called it
+#   (follow_script), distortion-resume.service, or the next command (settle).
+# All of it is called where `set -e` does not apply: every step checks itself.
+
+DOWN_BEFORE=""   # the parts that did not work before the change: they do not count against it
+TRIAL_KEPT=0     # 1 when this run has kept a change before
+TRIAL_LATE=0     # 1 when the change began long ago: people have used it since, and what they wrote stays
+
+# note_down -> DOWN_BEFORE. A part that is only just starting gets a moment, once.
+note_down() {
+  local before=$DOWN_BEFORE
+  wait_until 30 as_before || true
+  DOWN_BEFORE=$(unhealthy_list)
+  if [[ -n $DOWN_BEFORE && $DOWN_BEFORE != "$before" ]]; then
+    warn "Does not work already, so what comes now is not judged by it: $DOWN_BEFORE"
+    history_log "did not work before: $DOWN_BEFORE"
+  fi
+}
+
+# as_before [part…] -> 0 when every part works that worked before the change, and each one named here
+as_before() {
+  local part
+  for part in $(unhealthy_list); do
+    if [[ " $DOWN_BEFORE " != *" $part "* || " $* " == *" $part "* ]]; then return 1; fi
+  done
+}
+
+# changed_parts -> the parts every server needs that run another image than before the change
+changed_parts() {
+  local c
+  for c in $(required_components); do
+    if [[ $(comp_pin "$c") == "$(pin_in "$DS_DIR/state/trial/images.env" "$c")" ]]; then continue; fi
+    printf '%s ' "$c"
+    if [[ $c == gateway ]]; then printf 'keyholder '; fi
+  done
+}
+
+# begin_trial configuration|images [copy of the data]: nothing has changed yet, and everything may from here on. 1, with
+# nothing changed, when it could not be written.
+begin_trial() {
+  local t="$DS_DIR/state/trial" sum
+  rm -rf -- "$t.new"
+  mkdir -m 700 "$t.new" && cp -Rp "$DS_DIR/compose.yml" "$DS_DIR/config" "$DS_DIR/state/images.env" "$t.new/" || return 1
+  printf '%s\n' "$1" >"$t.new/kind" && script_id >"$t.new/by" && printf '%s\n' "$DOWN_BEFORE" >"$t.new/down" || return 1
+  if [[ -n ${2:-} ]]; then printf '%s\n' "$2" >"$t.new/data" || return 1; fi
+  if [[ -f $DS_DIR/state/script ]]; then
+    cp -p "$DS_DIR/state/script" "$t.new/script" || return 1
+    # The command belongs to the configuration only when it is the one that wrote it.
+    sum=$(cut -d' ' -f2 "$t.new/script")
+    if [[ -f $DS_BIN && $(file_sum "$DS_BIN") == "$sum" ]]; then cp -p "$DS_BIN" "$t.new/distortion" || return 1; fi
+  fi
+  install_resume
+  # On the disk before its name says that it is complete: the power may go at any moment from here on.
+  sync -- "$t.new" "$t.new"/* "$t.new"/config/* 2>/dev/null || true
+  mv -T "$t.new" "$t"
+}
+
+# end_trial: what was written is started and judged. 0 when it stays, 1 when the version before runs again. A container
+# that only the configuration before knows runs on until the change stays, and so do the optional parts.
+end_trial() {
+  if : >"$DS_DIR/state/trial/started"; then
+    required_up >/dev/null 2>&1 || true
+    start_stopped
+    # shellcheck disable=SC2046 # one part a word
+    if ! wait_until "$HEALTH_SECONDS" as_before $(changed_parts); then condemn
+    elif keep_trial; then return 0
+    else warn "It works, but that could not be written down in $DS_DIR. Going back."; fi
+  fi
+  go_back || die "The version before could not be put back. Is the disk of $DS_DIR full? Free some space and run any distortion command: it goes on with it."
+  if wait_until "$HEALTH_SECONDS" as_before; then ok "Back on the version before."
+  else warn "The version before does not work either: $(unhealthy_list). See: distortion status, and docker logs distortion-gateway"; fi
+  return 1
+}
+
+# keep_trial: what runs stays. The command and its timers go with the configuration. 1 when it could not be written.
+keep_trial() {
+  local t="$DS_DIR/state/trial" p="$DS_DIR/state/previous"
+  if [[ $(cat "$t/kind") == configuration ]]; then
+    install_self || return 1
+    install_timer >/dev/null 2>&1 || true
+    open_swarm_port || true
+    env_drop_images || true
+    if ! own_configuration; then
+      configuration_done || return 1
+      history_log "configuration rewritten by script $SCRIPT_VERSION"
+    fi
+    # What only earlier scripts read.
+    rm -f -- "$DS_DIR/state/images.prev.env" "$DS_DIR/state/livekit-ip"
+  fi
+  if cmp -s "$t/images.env" "$DS_DIR/state/images.env" && cmp -s "$t/script" "$DS_DIR/state/script"; then
+    # Other settings, no other version: the way back stays what it was.
+    rm -rf -- "$t"
+  elif [[ $TRIAL_KEPT == 1 ]]; then
+    # The second change of one run: the way back leads to before the first.
+    if [[ -f $t/data && ! -f $p/data ]]; then cp "$t/data" "$p/data" || return 1; fi
+    rm -rf -- "$t"
+  else
+    rm -rf -- "$p"
+    mv -T "$t" "$p" || return 1
+    TRIAL_KEPT=1
+  fi
+}
+
+skip_from_now_on() { if ! quarantined "$1"; then printf '%s\n' "$1" >>"$DS_DIR/state/quarantine"; fi; }
+
+# condemn: a change that did not work is not tried again. A script that is new here is skipped whole, with the versions
+# it names. Of new images those are skipped whose own part does not work, or all of them when another part broke.
+condemn() {
+  local t="$DS_DIR/state/trial" down changed c failed=()
+  down=$(unhealthy_list) changed=$(changed_parts)
+  warn "This did not become healthy (not ready: ${down:-nothing now}). Going back."
+  if [[ $(cat "$t/kind") == configuration ]] && ! cmp -s "$t/script" "$t/by"; then
+    skip_from_now_on "script $(cut -d' ' -f2 "$t/by")"
+    history_log "script $(cut -d' ' -f1 "$t/by") does not work here (not ready: $down): back on the version before, and skipped from now on"
+    return 0
+  fi
+  for c in $changed; do if [[ " $down " == *" $c "* ]]; then failed+=("$c"); fi; done
+  # shellcheck disable=SC2206 # one part a word
+  if ((${#failed[@]} == 0)); then failed=($changed); fi
+  for c in "${failed[@]}"; do skip_from_now_on "$(comp_pin "${c/keyholder/gateway}")"; done
+  history_log "update failed, rolled back: ${changed:-the configuration }(not ready: $down)"
+}
+
+put_back() { cp -p "$DS_DIR/state/trial/$1" "$2.new" && mv "$2.new" "$2"; }
+# go_back: what state/trial keeps runs again. Every step can be done twice, so that one that is cut off in here is
+# finished by the next run. 1 when something could not be put back: the folder stays, for another try.
+go_back() {
+  local t="$DS_DIR/state/trial" f code=0
+  : 2>/dev/null >"$t/back" || true
+  for f in "$t"/config/*; do put_back "config/${f##*/}" "$DS_DIR/config/${f##*/}" || return 1; done
+  for f in "$DS_DIR"/config/*; do if [[ ! -e $t/config/${f##*/} ]]; then rm -f -- "$f"; fi; done
+  put_back compose.yml "$DS_DIR/compose.yml" && put_back images.env "$DS_DIR/state/images.env" || return 1
+  if [[ -f $t/distortion ]]; then put_back distortion "$DS_BIN" || return 1; fi
+  if [[ -f $t/script ]]; then put_back script "$DS_DIR/state/script" || return 1; else rm -f -- "$DS_DIR/state/script"; fi
+  load_pins
+  # The address may have changed since those files were written.
+  write_address || true
+  # Only a version that has run can have changed the data.
+  if [[ -s $t/data && -f $t/started && $TRIAL_LATE == 0 ]]; then
+    stop_writers || true
+    # Removed: nothing may start on data that is half put back, not even when the machine restarts.
+    docker rm -f distortion-gateway distortion-chat-relay distortion-keyholder >/dev/null 2>&1 || true
+    restore_snapshot "$(cat "$t/data")" || code=$?
+    if ((code > 1)); then return 1; fi
+    if ((code == 1)); then
+      warn "The copy of the data $(cat "$t/data") cannot be read: the data stays as it is."
+      history_log "the copy of the data $(cat "$t/data") cannot be read: the data stays as it is"
+    fi
+    # Once: what is written from here on stays, also when this is cut off and done again.
+    rm -f -- "$t/data"
+  fi
+  required_up --remove-orphans >/dev/null 2>&1 || true
+  optional_up || true
+  # An earlier script called external-integrations gifs.
+  if grep -qx "    container_name: distortion-gifs" "$DS_DIR/compose.yml"; then dc up -d --no-deps gifs >/dev/null 2>&1 || true; fi
+  start_stopped
+  rm -rf -- "$t"
+}
+
+# settle: ends what a run that was cut off left. A change that this script has started is judged as if nothing had
+# happened, since people may have used it for a while. Any other goes back.
+settle() {
+  local t="$DS_DIR/state/trial"
+  if [[ -d $t ]]; then
+    DOWN_BEFORE=$(cat "$t/down" 2>/dev/null || true)
+    if [[ ! -f $t/back && -n $(find "$t/started" -mmin +30 2>/dev/null) ]]; then TRIAL_LATE=1; fi
+    if [[ -f $t/started && ! -f $t/back && $(cat "$t/by" 2>/dev/null) == "$(script_id)" ]]; then
+      warn "The last change was cut off after its start. Looking whether it works, which can take some minutes."
+      history_log "a change was cut off after its start: judging it now"
+      end_trial || true
+    else
+      warn "The last change was cut off. Going back to the version before it."
+      history_log "a change was cut off: back on the version before"
+      go_back || return 1
+    fi
+  fi
+  start_stopped
+}
+
+# on_exit: the last step of every run. One that holds the lock and ends in the middle of something (an error, Ctrl-C,
+# the end of the terminal, systemd) does not leave the server stopped or half changed.
+on_exit() {
+  local code=$? t="$DS_DIR/state/trial"
+  set +e
+  trap - ERR
+  trap '' HUP INT TERM PIPE
+  if [[ $LOCKED == 1 && -d $t ]]; then
+    warn "Stopped in the middle of a change: going back to the version before."
+    history_log "stopped in the middle of a change (status $code): back on the version before"
+    # A script that ends by itself in its own first trial would do so every night.
+    if ((code < 128)) && [[ $(cat "$t/kind") == configuration && ! -f $t/back ]] && ! cmp -s "$t/script" "$t/by"; then
+      skip_from_now_on "script $SCRIPT_SUM"
+    fi
+    go_back || warn "The version before could not be put back. Is the disk of $DS_DIR full? Free some space and run any distortion command: it goes on with it."
+  fi
+  if [[ $LOCKED == 1 ]]; then start_stopped; fi
+  exit "$code"
+}
 # ================================================================ checks
 
 valid_ipv4() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
@@ -1434,11 +1728,8 @@ cmd_tune() {
 # ================================================================ rendering (compose.yml and the two configs)
 
 render_all() {
-  env_drop_images
-  mkdir -p "$DS_DIR/config"
-  chmod 755 "$DS_DIR/config"
-  render_livekit
-  if [[ $DISTORTION_TLS == caddy ]]; then render_caddy; else rm -f "$DS_DIR/config/caddy.yaml"; fi
+  mkdir -p "$DS_DIR/config" && chmod 755 "$DS_DIR/config" && render_livekit || return 1
+  if [[ $DISTORTION_TLS == caddy ]]; then render_caddy || return 1; else rm -f "$DS_DIR/config/caddy.yaml"; fi
   render_compose
 }
 
@@ -1456,6 +1747,22 @@ write_config() {
 # sum stands in a label of the service in compose.yml: `docker compose up` starts the part again when its file is
 # another one, and leaves it alone when it is not.
 config_sum() { file_sum "$DS_DIR/config/$1.yaml"; }
+
+# write_address: the address LiveKit announces ($NODE_PUBLIC_IP), in the configuration that runs, whichever script
+# wrote it; nothing else of it changes. 1, with the files as they were, when one could not be read or written.
+write_address() {
+  local text label
+  valid_ipv4 "$NODE_PUBLIC_IP" || return 1
+  if ! grep -qxF "  node_ip: $NODE_PUBLIC_IP" "$DS_DIR/config/livekit.yaml"; then
+    text=$(sed "s/^  node_ip: .*/  node_ip: $NODE_PUBLIC_IP/" "$DS_DIR/config/livekit.yaml") && [[ -n $text ]] || return 1
+    write_config config/livekit.yaml 644 <<<"$text" || return 1
+  fi
+  label="      distortion.livekit-yaml: \"$(config_sum livekit)\""
+  if grep -q '^      distortion\.livekit-yaml: ' "$DS_DIR/compose.yml" && ! grep -qxF "$label" "$DS_DIR/compose.yml"; then
+    text=$(sed "s/^      distortion\.livekit-yaml: .*/$label/" "$DS_DIR/compose.yml") && [[ -n $text ]] || return 1
+    write_config compose.yml 600 <<<"$text" || return 1
+  fi
+}
 
 render_livekit() {
   local key=${LIVEKIT_KEYS%%:*} ice_lite=true
@@ -1645,11 +1952,12 @@ x-logging: &logging
     max-size: "20m"
     max-file: "5"
 
+# Every part restarts always: also one that was stopped for a copy of the data when the machine went down.
 services:
   gateway:
     image: \${PIN_GATEWAY:?run distortion update}
     container_name: distortion-gateway
-    restart: unless-stopped
+    restart: always
     stop_grace_period: 45s
     environment:
       Storage__KeyFile: /app/secrets/db-key
@@ -1712,7 +2020,7 @@ $binds
   chat-relay:
     image: \${PIN_CHAT_RELAY:?run distortion update}
     container_name: distortion-chat-relay
-    restart: unless-stopped
+    restart: always
     stop_grace_period: 45s
     environment:
       PORT: "4000"
@@ -1736,7 +2044,7 @@ $binds
   p2p:
     image: \${PIN_P2P:?run distortion update}
     container_name: distortion-p2p
-    restart: unless-stopped
+    restart: always
     environment:
       P2p__OwnOrigins__0: https://$GATEWAY_DOMAIN
       P2p__DataDir: /data
@@ -1771,7 +2079,7 @@ $gifs_service
   livekit:
     image: \${PIN_LIVEKIT:?run distortion update}
     container_name: distortion-livekit
-    restart: unless-stopped
+    restart: always
     stop_grace_period: 60s
     network_mode: host
     # The sum of config/livekit.yaml: LiveKit reads that file only when it starts, and another sum starts it again.
@@ -1792,7 +2100,7 @@ $gifs_service
     image: \${PIN_CADDY:-none}
     profiles: [tls]
     container_name: distortion-caddy
-    restart: unless-stopped
+    restart: always
     network_mode: host
     # The sum of config/caddy.yaml, as for LiveKit.
     labels:
@@ -1810,7 +2118,7 @@ $gifs_service
     image: \${PIN_GATEWAY:?run distortion update}
     command: [keyholder]
     container_name: distortion-keyholder
-    restart: unless-stopped
+    restart: always
     stop_grace_period: 45s
     environment:
       KEYHOLDER_GATEWAY_URL: http://gateway:8080
@@ -1861,7 +2169,7 @@ gifs_service_yaml() {
     image: \${PIN_EXTERNAL_INTEGRATIONS:-\${PIN_GIFS:-none}}
     profiles: [external-integrations]
     container_name: distortion-external-integrations
-    restart: unless-stopped
+    restart: always
     environment:
       Gifs__GifsDir: /data
       Gifs__Listen: 0.0.0.0:8098
@@ -2094,7 +2402,7 @@ buffer_check() {
   BUF_MOUNT=$(dir_mount "$dir")
   [[ -n $BUF_MOUNT ]] || BUF_MOUNT=$dir
   [[ $probe == 1 ]] || return 0
-  if livekit_busy; then
+  if [[ $(call_state) != none ]]; then
     BUF_WHY="A call is live, and the disk's write test does not run during a call. Run the installer again, or 'sudo distortion buffer on', after the call."
     return 1
   fi
@@ -2247,7 +2555,7 @@ buffer_service_yaml() {
     image: \${PIN_BUFFER:-none}
     profiles: [buffer]
     container_name: distortion-buffer
-    restart: unless-stopped
+    restart: always
     environment:
       Buffer__Listen: 0.0.0.0:8097
       Buffer__Dir: /data
@@ -2277,14 +2585,7 @@ EOF
 
 # buffer_wait seconds -> 0 once the buffer's own health check passes (it is ready at once: what an earlier run left
 # on the disk is deleted in the background)
-buffer_wait() {
-  local t
-  for ((t = 0; t < $1; t += 5)); do
-    if container_ok distortion-buffer; then return 0; fi
-    sleep 5
-  done
-  return 1
-}
+buffer_wait() { wait_until "$1" container_ok distortion-buffer; }
 
 # buffer_status_json -> the service's /internal/status. It has no port on the host, so the request is made inside
 # its own container, with the shell the image has.
@@ -2410,14 +2711,15 @@ buffer_tidy() {
   buffer_wipe
 }
 
-# buffer_remove: the container, what it held, the setting and the pin; then the gateway without the buffer. The
-# folder stays, without what the buffer held: it may be a disk of its own mounted there, which cannot be removed,
-# and nothing about the files may keep the setting from being turned off.
+# buffer_remove: the container with its image, what it held, the setting and the pin; then the gateway without the
+# buffer. The folder stays, without what the buffer held: it may be a disk of its own mounted there, which cannot be
+# removed, and nothing about the files may keep the setting from being turned off.
 buffer_remove() {
   local c
   # shellcheck disable=SC2034 # read through write_pins' name reference
   local -A pins=()
   docker rm -f distortion-buffer >/dev/null 2>&1 || true
+  if [[ -n $(comp_pin buffer) ]]; then docker image rm "$(comp_pin buffer)" >/dev/null 2>&1 || true; fi
   buffer_wipe
   set_env_key DISTORTION_BUFFER off
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
@@ -2443,9 +2745,7 @@ buffer_start() {
   pin=$(comp_pin buffer)
   if [[ -n $pin ]] && ! quarantined "$pin"; then
     # The image this server runs: downloaded only if Docker no longer has it.
-    if ! docker image inspect "$pin" >/dev/null 2>&1 && ! pull "$pin"; then
-      BUF_WHY="Could not download $pin. Nothing was changed."; return 1
-    fi
+    if ! have_image "$pin"; then BUF_WHY="Could not download $pin. Nothing was changed."; return 1; fi
   else
     step "Downloading"
     if ! pin=$(target_pin buffer 2>/dev/null); then BUF_WHY="Could not find $(comp_ref buffer). Nothing was changed."; return 1; fi
@@ -2456,7 +2756,7 @@ buffer_start() {
     ok "buffer"
   fi
   # The question and the download took time: a call that started since is not cut off by the gateway's restart.
-  if [[ $NOW == 0 ]] && livekit_busy; then
+  if [[ $NOW == 0 && $(call_state) != none ]]; then
     BUF_WHY="A call started meanwhile, and turning buffered streaming on restarts the gateway. Nothing was changed."
     return 1
   fi
@@ -2502,9 +2802,9 @@ buffer_start() {
 buffer_on() {
   lock_or_die
   step "Buffered streaming"
-  if [[ $NOW == 0 ]] && livekit_busy; then
-    die "A call is live. Turning buffered streaming on restarts the gateway, and the disk's write test never runs during a call: try again when the call has ended."
-  fi
+  buffer_configurable
+  REFUSAL="A call is live. Turning buffered streaming on restarts the gateway, and the disk's write test never runs during a call: try again when the call has ended."
+  no_call
   prepare_dirs
   buffer_intro
   buffer_check 1 || die "$BUF_WHY"
@@ -2516,13 +2816,18 @@ buffer_off() {
   lock_or_die
   step "Buffered streaming"
   if ! comp_wanted buffer && ! docker inspect distortion-buffer >/dev/null 2>&1; then ok "Already off"; return 0; fi
-  if [[ $NOW == 0 ]] && livekit_busy; then
-    die "A call is live. Turning buffered streaming off restarts the gateway; 'distortion buffer off --now' does it anyway."
-  fi
+  buffer_configurable
+  REFUSAL="A call is live. Turning buffered streaming off restarts the gateway; 'distortion buffer off --now' does it anyway."
+  no_call
   buffer_remove
   wait_healthy 120 || warn "Not every service is healthy yet: $(unhealthy_list)"
   ok "Buffered streaming is off; the buffer and what it held are removed"
   history_log "buffered streaming off"
+}
+
+# buffer_configurable: on and off write the configuration again, which has to be this script's own for that.
+buffer_configurable() {
+  own_configuration || die "This server still runs the configuration of an earlier script. Run 'sudo distortion apply' first."
 }
 
 cmd_buffer() { # on|off|status
@@ -2551,8 +2856,6 @@ buffer_nightly() {
   : >"$mark"
   history_log "buffered streaming: the $((DISTORTION_BUFFER_MB / 1024)) GiB of disk dedicated to it no longer fit this server (${why:-it has $(mb_text "$BUF_FREE_MB") for it now}); 'distortion buffer on' chooses again"
 }
-
-# ================================================================ self install and the nightly timer
 
 # ================================================================ traffic limits (optional)
 
@@ -3075,20 +3378,38 @@ cmd_traffic() { # status|set|off|tick
   esac
 }
 
+# ================================================================ self install and the timers
+
+# install_self: this script becomes the distortion command, whole or not at all
 install_self() {
-  local tmp
-  if [[ -n $SCRIPT_FILE ]]; then
-    if [[ $(readlink -f "$SCRIPT_FILE") != "$DS_BIN" ]]; then install -m 0755 "$SCRIPT_FILE" "$DS_BIN"; fi
-  else
-    # Run through curl|bash: the script is not on disk, so fetch the same file.
-    tmp=$(mktemp)
-    curl -fsSL "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; die "Could not download $SCRIPT_URL"; }
-    bash -n "$tmp" || { rm -f "$tmp"; die "The downloaded script is damaged."; }
-    install -m 0755 "$tmp" "$DS_BIN"
-    SCRIPT_SUM=$(file_sum "$tmp")
-    rm -f "$tmp"
-  fi
+  if [[ $(readlink -f "$SCRIPT_FILE") == "$DS_BIN" ]]; then return 0; fi
+  install -m 0755 "$SCRIPT_FILE" "$DS_BIN.new" && [[ $(file_sum "$DS_BIN.new") == "$SCRIPT_SUM" ]] &&
+    mv "$DS_BIN.new" "$DS_BIN" || return 1
   ok "Command installed: distortion"
+}
+
+# install_resume: a change or a backup that was cut off is ended at the start of the machine, and right after a nightly
+# run that did not get to its end.
+install_resume() {
+  [[ -d /etc/systemd/system ]] || return 0
+  cat >/etc/systemd/system/distortion-resume.service <<EOF
+[Unit]
+Description=Distortion: end a change that was cut off
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=|$DS_DIR/state/trial
+ConditionPathExists=|$DS_DIR/state/stopped
+
+[Service]
+Type=oneshot
+ExecStart=$DS_BIN resume
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable distortion-resume.service >/dev/null 2>&1 || true
 }
 
 install_timer() {
@@ -3101,11 +3422,13 @@ install_timer() {
 Description=Distortion nightly backup and update
 Wants=network-online.target
 After=network-online.target docker.service
+OnFailure=distortion-resume.service
 
 [Service]
 Type=oneshot
 ExecStart=$DS_BIN nightly
 TimeoutStartSec=4h
+TimeoutStopSec=10min
 Nice=10
 IOSchedulingClass=idle
 EOF
@@ -3131,7 +3454,7 @@ After=network-online.target docker.service
 [Service]
 Type=oneshot
 ExecStart=$DS_BIN ipwatch
-TimeoutStartSec=5min
+TimeoutStartSec=30min
 EOF
     cat >/etc/systemd/system/distortion-ipwatch.timer <<EOF
 [Unit]
@@ -3148,6 +3471,7 @@ EOF
     systemctl disable --now distortion-ipwatch.timer >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer
   fi
+  install_resume
   systemctl daemon-reload
   systemctl enable --now distortion-nightly.timer >/dev/null 2>&1
   ok "Nightly at $DISTORTION_UPDATE_TIME $DISTORTION_UPDATE_TIMEZONE (systemd timer distortion-nightly)"
@@ -3176,7 +3500,7 @@ cmd_ipwatch() {
     fi
     # .env last: a run that stops before it does all of this again.
     NODE_PUBLIC_IP=$now
-    render_all
+    write_address
     set_env_key NODE_PUBLIC_IP "$now"
     if [[ -n $DISTORTION_CLOUDFLARE_TOKEN ]] && command -v python3 >/dev/null; then
       CLOUDFLARE_TOKEN=$DISTORTION_CLOUDFLARE_TOKEN
@@ -3187,12 +3511,19 @@ cmd_ipwatch() {
   # LiveKit announces its address to every caller and reads it only when it starts. The label compose.yml gives it and
   # the one of the container that was started say whether that start is still due, also when a call put it off before.
   # On standby it is stopped, and starts with the new file when standby ends.
+  # An earlier script's compose.yml has no label: there the file is newer than the container's start.
   written=$(sed -n 's/^      distortion\.livekit-yaml: "\(.*\)"$/\1/p' "$DS_DIR/compose.yml")
-  running=$(docker inspect -f '{{if ne .State.Status "created"}}{{with index .Config.Labels "distortion.livekit-yaml"}}{{.}}{{end}}{{end}}' \
-    distortion-livekit 2>/dev/null || true)
-  if [[ $running == "$written" ]] || traffic_standby; then return 0; fi
-  if livekit_busy; then history_log "LiveKit moves to $NODE_PUBLIC_IP after the current call"; return 0; fi
-  dc up -d --no-deps livekit
+  if [[ -n $written ]]; then
+    running=$(docker inspect -f '{{if ne .State.Status "created"}}{{with index .Config.Labels "distortion.livekit-yaml"}}{{.}}{{end}}{{end}}' \
+      distortion-livekit 2>/dev/null || true)
+    if [[ $running == "$written" ]]; then return 0; fi
+  else
+    running=$(docker inspect -f '{{.State.StartedAt}}' distortion-livekit 2>/dev/null) || return 0
+    if (($(stat -c %Y "$DS_DIR/config/livekit.yaml") <= $(date -d "$running" +%s))); then return 0; fi
+  fi
+  if traffic_standby; then return 0; fi
+  if [[ $(call_state) != none ]]; then history_log "LiveKit moves to $NODE_PUBLIC_IP after the current call"; return 0; fi
+  dc up -d --no-deps --force-recreate livekit
   history_log "LiveKit restarted on $NODE_PUBLIC_IP"
 }
 
@@ -3225,10 +3556,22 @@ cmd_export_keys() {
 
 # ================================================================ commands: update, nightly, rollback, backup
 
+# lock_or_die: one command at a time changes the server. Whoever holds the lock first ends what a run that was cut off
+# left behind (settle). A script that another one called to take its place (follow_script) runs under that one's lock.
+LOCKED=0
 lock_or_die() {
   mkdir -p "$DS_DIR/state"
-  exec 9>"$DS_DIR/state/lock"
-  flock -n 9 || die "Another distortion command is running (an update or a backup). Try again later."
+  if [[ ${DS_HANDED_OVER:-0} != 1 ]]; then
+    exec 9>"$DS_DIR/state/lock"
+    flock -w 10 9 || die "Another distortion command is running (an update or a backup). Try again later."
+    # The command before this one may have changed all of it.
+    if [[ $(readlink -f "$SCRIPT_FILE") == "$DS_BIN" && $(file_sum "$DS_BIN") != "$SCRIPT_SUM" ]]; then
+      die "The distortion command was updated meanwhile. Run the same command again."
+    fi
+    if installed; then load_env; load_pins; fi
+  fi
+  LOCKED=1
+  settle || die "A change was cut off, and the version before could not be put back. Is the disk of $DS_DIR full? Free some space and run the same command again."
 }
 
 require_installed() {
@@ -3238,37 +3581,180 @@ require_installed() {
   load_pins
 }
 
-# put_off manual|nightly -> 0 when a live call puts an update off, because it restarts what changes; never with --now.
-# `distortion update` ends here and says how to go on. The nightly run, which has waited for the end of a call before,
-# goes on without the update and tries the next night: what is put off once stays put off for the whole run, so that
-# the configuration never starts without the images it came with.
-PUT_OFF=0
+# distortion resume: run by distortion-resume.service, at the start of the machine and after a nightly run that did not
+# get to its end, when something is left to end. Taking the lock does it.
+cmd_resume() {
+  require_installed
+  lock_or_die
+}
+
+# give_up manual|nightly|asked "why": an update cannot go on, and nothing was changed yet. A person's command ends here;
+# the nightly run writes it down and goes on without the update.
+give_up() {
+  if [[ $1 != nightly ]]; then die "$2"; fi
+  warn "$2"
+  history_log "no update: $2"
+}
+
+# put_off manual|nightly|asked -> 0 when a live call puts an update off, because it restarts what changes; never with
+# --now. A person's command ends here and says how to go on (no_call). The nightly run, which has waited for the end of
+# a call before, tries the next night.
 put_off() {
-  if [[ $PUT_OFF == 1 ]]; then return 0; fi
-  if [[ $NOW == 1 ]] || ! livekit_busy; then return 1; fi
-  if [[ $1 != nightly ]]; then die "A call is live right now. Run 'distortion update --now' to update anyway (it drops the call)."; fi
-  PUT_OFF=1
+  if [[ $1 != nightly ]]; then no_call; return 1; fi
+  if [[ $NOW == 1 || $(call_state) == none ]]; then return 1; fi
   history_log "update postponed: a call is live"
   warn "A call is live; trying tomorrow."
 }
 
-# do_update mode: manual|nightly|check -> 0 up to date or updated, 1 failed (rolled back)
-# New images start together with this script's configuration, so what only the new LiveKit knows is never read by the
-# one before. The callers bring what is left of the configuration afterwards (apply_script_changes).
+# ---- the script
+
+# fetch_script file -> 0 when the script servers follow is in that file, complete
+fetch_script() {
+  # shellcheck disable=SC2016 # the script's own last line
+  curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 10485760 "$SCRIPT_URL" -o "$1" 2>/dev/null &&
+    bash -n "$1" 2>/dev/null && [[ -n $(script_version "$1") && $(tail -n 1 "$1") == 'main "$@"' ]]
+}
+script_version() { sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "$1" | head -n 1; }
+# script_id -> the script that runs, as state/script names it: its number and the sum of its file. The number is raised
+# by hand, so another script can have the same one.
+script_id() { printf '%s %s\n' "$SCRIPT_VERSION" "$SCRIPT_SUM"; }
+# own_configuration -> 0 when this script wrote the configuration that runs (state/script). Until a first change by it
+# has ended well, the files are another script's. They stay as they are then: nothing is rendered, and only the images
+# of the gateway and distortion-p2p are updated, because an earlier script may call the optional parts by other names.
+own_configuration() { [[ $(cat "$DS_DIR/state/script" 2>/dev/null) == "$(script_id)" ]]; }
+# configuration_done: this script's configuration is written and runs.
+configuration_done() { script_id >"$DS_DIR/state/script.new" && mv "$DS_DIR/state/script.new" "$DS_DIR/state/script"; }
+
+# follow_script manual|nightly: before an update the script that servers follow is asked for, so that a new setting or
+# version reaches every server without anyone signing in. Another one than this runs the whole command in its place,
+# and becomes the distortion command once its configuration has run well (keep_trial). This script stays behind it: when
+# the other one is cut off or stops early, this one puts the server back and goes on with the nightly run itself. Any
+# failure to get it keeps this one. DISTORTION_SELF_UPDATE=false in .env turns it off.
+# FOLLOWED is 1 when the script that runs is the one servers follow, or the one its owner keeps.
+FOLLOWED=0
+follow_script() {
+  local new="$DS_DIR/state/newer.sh" sum version code=0
+  if [[ ${DS_HANDED_OVER:-0} == 1 || ${DISTORTION_SELF_UPDATE:-true} == false ]]; then FOLLOWED=1; return 0; fi
+  if ! fetch_script "$new"; then
+    rm -f -- "$new"
+    warn "Could not download the script servers follow; going on with this one ($SCRIPT_VERSION)."
+    history_log "could not download the script servers follow; going on with $SCRIPT_VERSION"
+    return 0
+  fi
+  sum=$(file_sum "$new") version=$(script_version "$new")
+  if [[ $sum == "$SCRIPT_SUM" ]]; then FOLLOWED=1; rm -f -- "$new"; return 0; fi
+  if quarantined "script $sum"; then
+    say "  Script $version did not work on this server before; skipped until a newer one."
+    rm -f -- "$new"
+    return 0
+  fi
+  ok "Script $version takes over from $SCRIPT_VERSION"
+  history_log "script $version takes over from $SCRIPT_VERSION"
+  DS_HANDED_OVER=1 bash "$new" "${DS_ARGS[@]}" || code=$?
+  rm -f -- "$new"
+  if [[ $code == 0 ]]; then exit 0; fi
+  load_env
+  load_pins
+  settle || die "Script $version was cut off, and the version before could not be put back. Is the disk of $DS_DIR full?"
+  # A person has its answer, and where it is the distortion command by now this script's time is over.
+  if [[ $1 != nightly || $(file_sum "$DS_BIN") == "$sum" ]]; then exit "$code"; fi
+  history_log "script $version stopped early (status $code); going on with $SCRIPT_VERSION"
+}
+
+# ---- this script's configuration, and new images
+
+# change_to configuration|images name-of-the-pins manual|nightly|asked: the trial of a change that is downloaded. The
+# data is copied first when a new image will write it. 0: the change runs and stays. 1: nothing has changed, or the
+# version before runs again; a person's command may end here (give_up).
+change_to() {
+  local kind=$1 mode=$3 copy=""
+  local -n _ct_next=$2
+  note_down
+  if [[ ${_ct_next[gateway]} != "$(comp_pin gateway)" || ${_ct_next[chat-relay]} != "$(comp_pin chat-relay)" ]]; then
+    if ! stop_writers || ! copy=$(take_snapshot pre-update 3); then
+      start_stopped
+      give_up "$mode" "No copy of the data could be made, so nothing was changed. Free some disk space."
+      return 1
+    fi
+    ok "Data copied to $copy"
+  fi
+  if ! { begin_trial "$kind" "$copy" && write_change "$kind" "$2"; }; then
+    if [[ -d $DS_DIR/state/trial ]]; then go_back || true; fi
+    start_stopped
+    give_up "$mode" "The configuration could not be written in $DS_DIR, so nothing was changed. Is the disk full?"
+    return 1
+  fi
+  end_trial
+}
+# write_change: the pins, and the files where they are this script's to write
+write_change() {
+  write_pins "$2" || return 1
+  load_pins
+  if [[ $1 == configuration ]] || own_configuration; then render_all || return 1; fi
+  prepare_dirs
+}
+
+# bring_configuration manual|nightly|asked: this script's configuration and the versions it names (comp_named) start
+# together, so that what only the new LiveKit knows is never read by the one before. 0 when they run, or when there is
+# nothing to bring; 1 when a call put them off, they could not be downloaded, or they ran and were taken back.
+# `distortion update` and the nightly run bring the configuration of the script servers follow, once; where it failed
+# they go on without it. `distortion apply` and the installer (asked) do what their person wants.
+bring_configuration() {
+  local mode=$1 c target due=0
+  local -A next=()
+  for c in "${COMPONENTS[@]}"; do next[$c]=$(comp_pin "$c"); done
+  if ! own_configuration; then
+    due=1
+    if [[ $mode != asked ]] && { [[ $FOLLOWED == 0 ]] || quarantined "script $SCRIPT_SUM"; }; then return 0; fi
+  fi
+  while IFS= read -r c; do
+    comp_named "$c" || continue
+    target=$(target_pin "$c")
+    if [[ $target == "${next[$c]}" ]]; then continue; fi
+    # An image of the owner's own choice that failed here; a script's own versions are skipped with the script.
+    if [[ $mode != asked ]] && quarantined "$target"; then continue; fi
+    next[$c]=$target due=1
+  done < <(required_components)
+  if [[ $mode != asked ]]; then
+    if [[ $due == 0 ]]; then return 0; fi
+    step "Bringing this server up to script $SCRIPT_VERSION"
+  fi
+  for c in "${COMPONENTS[@]}"; do
+    if [[ ${next[$c]} != "$(comp_pin "$c")" ]] && ! have_image "${next[$c]}"; then
+      give_up "$mode" "Could not download ${next[$c]}. Nothing was changed."
+      return 1
+    fi
+  done
+  # The download took time: a call that started since is not cut off.
+  if put_off "$mode"; then return 1; fi
+  change_to configuration next "$mode" || return 1
+  stack_up --remove-orphans >/dev/null 2>&1 || true
+  ok "Configuration written; what changed was restarted"
+}
+
+# do_update manual|nightly|check -> 0 up to date, updated or put off; 1 when nothing could be updated, or the new images
+# ran and were taken back. Our own images follow their tag; what the script names by digest comes with its
+# configuration (bring_configuration).
 do_update() {
   # changed: the parts every server runs; extra: the optional ones, which are handled on their own.
-  local mode=$1 c target cur changed=() extra=() kept=() snap
-  local -A next=() was=()
+  local mode=$1 c target cur changed=() extra=() kept=()
+  local -A next=() was=() wanted=()
+  # shellcheck disable=SC2034 # `was` is read through settle_optional's name reference
   for c in "${COMPONENTS[@]}"; do next[$c]=$(comp_pin "$c"); was[$c]=${next[$c]}; done
 
   step "Checking Docker Hub for new images"
   while IFS= read -r c; do
-    if ! target=$(target_pin "$c"); then warn "$c: could not read $(comp_ref "$c")"; continue; fi
+    if ! target=$(target_pin "$c"); then
+      warn "$c: could not read $(comp_ref "$c")"
+      if [[ $mode == nightly ]]; then history_log "$c: could not read which image $(comp_ref "$c") is now"; fi
+      continue
+    fi
     cur=$(comp_pin "$c")
     if [[ $target == "$cur" ]]; then ok "$c: up to date"
     elif quarantined "$target"; then warn "$c: ${target##*@sha256:} failed here before; skipped until a newer image"
+    elif [[ $mode != check ]] && ! comp_follows "$c"; then continue
     else
-      ok "$c: new image ${target##*:} (was ${cur##*:})"; next[$c]=$target
+      ok "$c: new image ${target##*:} (was ${cur##*:})"; wanted[$c]=$target
       if comp_optional "$c"; then extra+=("$c"); else changed+=("$c"); fi
     fi
   done < <(wanted_components)
@@ -3279,70 +3765,41 @@ do_update() {
   if put_off "$mode"; then return 0; fi
   step "Downloading"
   for c in "${changed[@]}"; do
-    pull "${next[$c]}" || die "Could not download ${next[$c]}. Nothing was changed."
+    if ! pull "${wanted[$c]}"; then give_up "$mode" "Could not download ${wanted[$c]}. Nothing was changed."; return 1; fi
     ok "$c"
   done
   for c in "${extra[@]}"; do
-    if pull "${next[$c]}"; then ok "$c"; kept+=("$c")
-    else warn "$c: could not download ${next[$c]}; it stays as it is until the next update."; next[$c]=${was[$c]}; fi
+    if pull "${wanted[$c]}"; then ok "$c"; kept+=("$c")
+    else
+      warn "$c: could not download ${wanted[$c]}; it stays as it is until the next update."
+      history_log "$c: could not download ${wanted[$c]}"
+    fi
   done
   extra=("${kept[@]}")
   if ((${#changed[@]} + ${#extra[@]} == 0)); then say "  Nothing to update."; return 0; fi
   # The download took time: a call that started since is not cut off either.
   if put_off "$mode"; then return 0; fi
-  prepare_dirs
-
-  if ((${#changed[@]} == 0)); then
-    # Only an optional part changed. It holds nothing to copy, and nothing else gets a new image: compose restarts
-    # that part alone (and the gateway, the first time, to point it at the part), and what this script configures
-    # differently. The pins of the last full update stay as they are for 'distortion rollback'.
-    step "Updating"
-    write_pins next
-    load_pins
-    render_all
-    if required_up --remove-orphans >/dev/null 2>&1; then CONFIGURATION_RUNS=1; fi
-    optional_up || CONFIGURATION_RUNS=0
-    settle_optional was "${extra[@]}"
-    # As after stack_up: what standby keeps stopped was started with the rest.
-    if traffic_standby; then traffic_hold; fi
-    wait_healthy 120 || warn "Not every service is healthy after the update: $(unhealthy_list)"
-    docker image prune -f >/dev/null 2>&1 || true
-    return 0
-  fi
 
   step "Updating"
-  stop_writers
-  if ! snap=$(take_snapshot pre-update 3); then
-    stack_up >/dev/null 2>&1 || true
-    die "No copy of the data could be made, so nothing was changed. Free some disk space."
-  fi
-  ok "Data copied to $snap"
-  cp -p "$DS_DIR/state/images.env" "$DS_DIR/state/images.prev.env"
-  write_pins next
-  load_pins
-  render_all
-  # The parts every server runs go first and are judged alone: an optional part keeps running as it is meanwhile, and
-  # gets its turn only once they are healthy. Whatever it does then, they are not taken back or skipped for it.
-  required_up --remove-orphans >/dev/null 2>&1 || true
-
-  if wait_healthy 300; then
+  # The parts every server runs go first and are judged alone: an optional part keeps running as it is meanwhile.
+  if ((${#changed[@]} > 0)); then
+    for c in "${changed[@]}"; do next[$c]=${wanted[$c]}; done
+    change_to images next "$mode" || return 1
     ok "Updated: ${changed[*]}"
     history_log "updated ${changed[*]}: $(for c in "${changed[@]}"; do printf '%s ' "${next[$c]##*:}"; done)"
-    optional_up || true
-    if ((${#extra[@]} > 0)); then settle_optional was "${extra[@]}"; fi
-    # One that kept its image and still cannot be started is dropped.
-    start_configuration
-    docker image prune -f >/dev/null 2>&1 || true
-    return 0
   fi
-
-  warn "The new version did not become healthy (${changed[*]}; not ready: $(unhealthy_list)). Going back."
-  for c in "${changed[@]}"; do echo "${next[$c]}" >>"$DS_DIR/state/quarantine"; done
-  history_log "update failed, rolled back: ${changed[*]}"
-  # An optional part's new image was not tried on its own: going back, it counts as never installed.
-  for c in "${extra[@]}"; do printf -v "PIN_$(comp_var "$c")" '%s' "${was[$c]}"; done
-  roll_back "$snap"
-  return 1
+  # Then the optional ones, each on its own. They hold nothing to copy, and compose restarts them alone (and the
+  # gateway, the first time, to point it at the part).
+  if ((${#extra[@]} > 0)); then
+    for c in "${extra[@]}"; do next[$c]=${wanted[$c]}; done
+    write_change images next || { give_up "$mode" "The configuration could not be written in $DS_DIR. Is the disk full?"; return 1; }
+    required_up --remove-orphans >/dev/null 2>&1 || true
+    optional_up || true
+    settle_optional was "${extra[@]}"
+  fi
+  # One that kept its image and still cannot be started is dropped.
+  stack_up --remove-orphans >/dev/null 2>&1 || true
+  docker image prune -f >/dev/null 2>&1 || true
 }
 
 # settle_optional name-of-the-previous-pins component…: an optional part that just got a new image is checked on its
@@ -3351,21 +3808,16 @@ do_update() {
 settle_optional() {
   local -n _so_was=$1
   shift
-  local c t good failed=()
+  local c failed=()
   # shellcheck disable=SC2034 # read through write_pins' name reference
   local -A pins=()
   for c in "$@"; do
-    good=0
-    for ((t = 0; t < 60; t += 5)); do
-      if container_ok "distortion-$c"; then good=1; break; fi
-      sleep 5
-    done
-    if [[ $good == 1 ]]; then
+    if wait_until 60 container_ok "distortion-$c"; then
       ok "Updated: $c"
       history_log "updated $c: $(comp_pin "$c" | sed 's/.*://')"
       continue
     fi
-    printf '%s\n' "$(comp_pin "$c")" >>"$DS_DIR/state/quarantine"
+    skip_from_now_on "$(comp_pin "$c")"
     if [[ -n ${_so_was[$c]:-} ]]; then
       warn "$c did not become healthy with its new image; it goes back to the previous one."
       history_log "update of $c failed: back on its previous image"
@@ -3378,68 +3830,32 @@ settle_optional() {
   ((${#failed[@]} > 0)) || return 0
   for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
   for c in "${failed[@]}"; do pins[$c]=${_so_was[$c]:-}; done
-  write_pins pins
-  load_pins
-  render_all
+  write_change images pins || return 1
   for c in "${failed[@]}"; do
     if [[ -z ${_so_was[$c]:-} ]]; then docker rm -f "distortion-$c" >/dev/null 2>&1 || true; fi
   done
-  start_configuration
 }
 
-# keep_optional_pins name-of-the-pins-before: after the earlier pins came back. An optional part they do not name
-# (it was turned on since) keeps the image it ran, unless that image failed here; without one it is off, and says so.
-# The profile is never left on without a pin: comp_enabled reads the pin.
-keep_optional_pins() {
-  local -n _ko_before=$1
-  local c rewrite=0
-  # shellcheck disable=SC2034 # read through write_pins' name reference
-  local -A pins=()
-  for c in "${COMPONENTS[@]}"; do pins[$c]=$(comp_pin "$c"); done
-  for c in "${OPTIONAL[@]}"; do
-    if ! comp_wanted "$c" || [[ -n ${pins[$c]} ]]; then continue; fi
-    if [[ -n ${_ko_before[$c]:-} ]] && ! quarantined "${_ko_before[$c]}"; then
-      pins[$c]=${_ko_before[$c]}; rewrite=1
-    else
-      warn "$c has no image to go back to: it is off until the next update finds one."
-      history_log "$c: off after going back (no image); the next update turns it on"
-      docker rm -f "distortion-$c" >/dev/null 2>&1 || true
-    fi
-  done
-  if [[ $rewrite == 1 ]]; then write_pins pins; load_pins; fi
-}
-
-roll_back() { # snapshot
-  local c
-  local -A before=()
-  # shellcheck disable=SC2034 # read through keep_optional_pins' name reference
-  for c in "${OPTIONAL[@]}"; do before[$c]=$(comp_pin "$c"); done
-  stop_writers
-  restore_snapshot "$1"
-  mv "$DS_DIR/state/images.prev.env" "$DS_DIR/state/images.env"
-  load_pins
-  keep_optional_pins before
-  render_all
-  start_configuration
-  if wait_healthy 300; then ok "Back on the previous version, with the data from before the update."
-  else warn "The previous version is not healthy either. See: distortion status, and docker logs distortion-gateway"; fi
-}
+# ---- the commands
 
 do_backup() { # kind keep
   local snap
-  stop_writers
-  if snap=$(take_snapshot "$1" "$2"); then ok "Data copied to $snap"; history_log "backup $snap"
-  else warn "Backup skipped."; fi
+  note_down
+  if stop_writers && snap=$(take_snapshot "$1" "$2"); then ok "Data copied to $snap"; history_log "backup $snap"
+  else warn "Backup skipped."; history_log "backup failed: the data could not be copied"; fi
+  start_stopped
   stack_up >/dev/null 2>&1 || true
-  wait_healthy 180 || warn "Not every service is healthy after the backup: $(unhealthy_list)"
+  wait_until 180 as_before || warn "Not every service is healthy after the backup: $(unhealthy_list)"
 }
 
 cmd_update() {
   require_installed
-  refresh_script "${DS_ARGS[@]}"
   lock_or_die
+  REFUSAL="A call is live right now. Run 'distortion update --now' to update anyway (it drops the call)."
+  follow_script manual
+  bring_configuration manual || die "This server does not run with script $SCRIPT_VERSION, so it is back on the version before. Run 'distortion update' again for new images."
   do_update manual || die "The update failed and the server went back to the previous version. See: distortion status"
-  apply_script_changes manual
+  if traffic_held p2p; then return 0; fi
   local mirror
   if mirror=$(mirror_fetch); then ok "Client mirror: asked its peers for new clients now ($mirror)"
   else warn "Client mirror: this p2p version cannot be asked to fetch now; it checks its peers every 5 minutes"; fi
@@ -3452,21 +3868,21 @@ cmd_check() {
 
 cmd_nightly() {
   require_installed
-  if [[ $DISTORTION_AUTO_UPDATE == true ]]; then refresh_script "${DS_ARGS[@]}"; fi
   lock_or_die
+  if [[ $DISTORTION_AUTO_UPDATE == true ]]; then follow_script nightly; fi
   history_log "nightly start"
-  if livekit_busy && ! wait_idle 120; then
+  local end=$((SECONDS + IDLE_SECONDS))
+  if ! wait_idle "$end"; then
     history_log "nightly skipped: a call was live for 2 hours"
     return 0
   fi
   do_backup nightly 7
   if [[ $DISTORTION_AUTO_UPDATE == true ]]; then
     # The backup took time: a call that started since is waited for once more.
-    if livekit_busy && ! wait_idle 120; then
+    if ! wait_idle "$end"; then
       history_log "update postponed: a call was live for 2 hours"
-    else
+    elif bring_configuration nightly; then
       do_update nightly || true
-      apply_script_changes nightly
     fi
     mirror_fetch >/dev/null || true
   fi
@@ -3477,37 +3893,60 @@ cmd_nightly() {
 cmd_backup() {
   require_installed
   lock_or_die
-  if [[ $NOW == 0 ]] && livekit_busy; then die "A call is live; a backup stops the server for a few seconds. Use --now to do it anyway."; fi
+  REFUSAL="A call is live; a backup stops the server for a few seconds. Use --now to do it anyway."
+  no_call
   step "Backing up the data (a few seconds of downtime)"
   do_backup manual 5
 }
 
+# distortion rollback: back to state/previous, which the last update left. The command and the configuration of then
+# return with the images, and the data where that update copied it.
 cmd_rollback() {
   require_installed
   lock_or_die
-  local snap refusal="A call is live, and going back restarts the server. Use --now to do it anyway."
-  if [[ $NOW == 0 ]] && livekit_busy; then die "$refusal"; fi
-  [[ -f $DS_DIR/state/images.prev.env ]] || die "There is no earlier version to go back to."
-  snap=$(find "$DS_DIR/snapshots" -maxdepth 1 -name 'pre-update-*.tar' -printf '%T@ %f\n' 2>/dev/null | sort -rn | cut -d' ' -f2- | head -n1)
-  [[ -n $snap ]] || die "There is no copy of the data from before the last update."
+  local p="$DS_DIR/state/previous" copy="" c pin
+  REFUSAL="A call is live, and going back restarts the server. Use --now to do it anyway."
+  no_call
+  [[ -d $p ]] || die "There is no earlier version to go back to."
+  if [[ -s $p/data ]]; then
+    copy=$(<"$p/data")
+    tar -tf "$copy" >/dev/null 2>&1 || die "The copy of the data from before the last update ($copy) is missing or damaged. Nothing was changed."
+  fi
   step "Go back to the version before the last update"
-  say "  The data returns to $snap: anything written since that update is lost."
-  confirm "Go back?" n || exit 0
-  # The question took time: a call that started since is not cut off either.
-  if [[ $NOW == 0 ]] && livekit_busy; then die "$refusal"; fi
-  # The images being left are skipped by later updates until a newer one is published. Not an optional part's: it
-  # is checked on its own after every update, and going back is not its fault.
-  local c pin
+  if [[ -n $copy ]]; then say "  The data returns to ${copy##*/}: anything written since that update is lost."
+  else say "  The data stays as it is: that update brought nothing that writes it."; fi
+  agree "Go back?" || exit 0
   while IFS= read -r c; do
-    pin=$(comp_pin "$c")
-    if [[ -n $pin ]]; then printf '%s\n' "$pin" >>"$DS_DIR/state/quarantine"; fi
+    pin=$(pin_in "$p/images.env" "$c")
+    if [[ -n $pin ]] && ! have_image "$pin"; then die "Could not download $pin. Nothing was changed."; fi
   done < <(required_components)
-  history_log "manual rollback to $snap"
-  roll_back "$DS_DIR/snapshots/$snap"
+  # The question and the download took time: a call that started since is not cut off either.
+  no_call
+  # What is left behind is skipped by later updates until a newer one is published: the script, and our own images that
+  # differ. Not an optional part's: it is checked on its own after every update, and going back is not its fault.
+  if ! cmp -s "$p/script" "$DS_DIR/state/script"; then skip_from_now_on "script $SCRIPT_SUM"; fi
+  while IFS= read -r c; do
+    if ! comp_named "$c" && [[ $(comp_pin "$c") != "$(pin_in "$p/images.env" "$c")" ]]; then skip_from_now_on "$(comp_pin "$c")"; fi
+  done < <(required_components)
+  # An optional part that was turned on since keeps the image it runs.
+  for c in "${OPTIONAL[@]}"; do
+    if comp_enabled "$c" && [[ -z $(pin_in "$p/images.env" "$c") ]]; then
+      printf 'PIN_%s=%s\n' "$(comp_var "$c")" "$(comp_pin "$c")" >>"$p/images.env"
+    fi
+  done
+  history_log "going back to the version before the last update${copy:+, with the data of $copy}"
+  : >"$p/back"
+  mv -T "$p" "$DS_DIR/state/trial"
+  go_back || die "The files of the version before could not be put back. Is the disk of $DS_DIR full? Free some space and run any distortion command: it goes on with it."
+  # .env may have changed since that update: the script of then, where it came back, writes its configuration again.
+  if [[ $(cut -d' ' -f2 "$DS_DIR/state/script" 2>/dev/null) == "$(file_sum "$DS_BIN")" ]]; then
+    DS_HANDED_OVER=1 "$DS_BIN" apply --now || true
+  fi
+  if wait_healthy; then ok "Back on the version before the last update${copy:+, with its data}."
+  else warn "Back on the version before the last update, but not every service is healthy: $(unhealthy_list). See: distortion status, and docker logs distortion-gateway"; fi
 }
 
 # ================================================================ commands: autoupdate, apply, self-update
-
 
 cmd_autoupdate() { # on|off|time HH:MM [TZ]
   require_installed
@@ -3527,85 +3966,28 @@ cmd_autoupdate() { # on|off|time HH:MM [TZ]
 cmd_apply() {
   require_installed
   lock_or_die
-  if [[ $NOW == 0 ]] && livekit_busy; then
-    die "A call is live, and this restarts what changed. Run it again when the call has ended, or add --now (it can drop the call). Nothing was changed."
-  fi
+  REFUSAL="A call is live, and this restarts what changed. Run it again when the call has ended, or add --now (it can drop the call). Nothing was changed."
+  no_call
   step "Applying $DS_DIR/.env"
-  render_all
-  prepare_dirs
-  open_swarm_port || true
-  stack_up --remove-orphans
-  install_timer
-  configuration_done
-  if wait_healthy 300; then ok "All services healthy"; else warn "Not ready: $(unhealthy_list)"; fi
+  bring_configuration asked || die "The server does not run with this configuration, so it is back on the one before. $DS_DIR/.env is as you left it."
+  if wait_healthy; then ok "All services healthy"; else warn "Not ready: $(unhealthy_list)"; fi
 }
 
+# distortion self-update: as an update does it, without new images of our own. On a server without an installation only
+# the command is replaced.
 cmd_self_update() {
   need_root
-  local tmp ver
-  tmp=$(mktemp)
-  curl -fsSL "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; die "Could not download $SCRIPT_URL"; }
-  bash -n "$tmp" || { rm -f "$tmp"; die "The downloaded script is damaged; nothing changed."; }
-  ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp" | cut -d'"' -f2)
-  say "  Installed: $SCRIPT_VERSION    Available: ${ver:-unknown}"
-  if [[ $ver == "$SCRIPT_VERSION" ]] && cmp -s "$tmp" "$DS_BIN"; then rm -f "$tmp"; ok "Already the newest script"; return; fi
-  confirm "Replace $DS_BIN with it?" y || { rm -f "$tmp"; exit 0; }
-  install -m 0755 "$tmp" "$DS_BIN"
-  rm -f "$tmp"
-  ok "Updated. Run 'distortion apply' to rewrite the configuration with it."
+  local new code=0 args=(apply)
+  new=$(mktemp)
+  fetch_script "$new" || { rm -f -- "$new"; die "Could not download $SCRIPT_URL; nothing changed."; }
+  say "  Installed: $SCRIPT_VERSION    Available: $(script_version "$new")"
+  if cmp -s "$new" "$DS_BIN"; then rm -f -- "$new"; ok "Already the newest script"; return 0; fi
+  if ! confirm "Replace $DS_BIN with it and write its configuration?" y; then rm -f -- "$new"; exit 0; fi
+  if [[ $NOW == 1 ]]; then args+=(--now); fi
+  if installed; then bash "$new" "${args[@]}" || code=$?; else install -m 0755 "$new" "$DS_BIN"; fi
+  rm -f -- "$new"
+  return "$code"
 }
-
-# refresh_script command...: before the nightly run and `distortion update`, take the newest script (a fix or a new
-# setting then reaches every server without anyone logging in) and run the same command with it. Only a different
-# script that passes `bash -n` replaces this one; any failure keeps this one and goes on. DISTORTION_SELF_UPDATE=false
-# in .env turns it off.
-refresh_script() {
-  [[ ${DISTORTION_SELF_UPDATE:-true} != false && ${DS_REEXEC:-0} != 1 ]] || return 0
-  local tmp ver
-  tmp=$(mktemp) || return 0
-  if ! curl -fsSL --max-time 60 "$SCRIPT_URL" -o "$tmp" 2>/dev/null || ! bash -n "$tmp" 2>/dev/null \
-    || cmp -s "$tmp" "$DS_BIN"; then
-    rm -f "$tmp"; return 0
-  fi
-  ver=$(grep -m1 '^SCRIPT_VERSION=' "$tmp" | cut -d'"' -f2)
-  if [[ -z $ver ]]; then rm -f "$tmp"; return 0; fi
-  install -m 0755 "$tmp" "$DS_BIN"
-  rm -f "$tmp"
-  history_log "script updated: $SCRIPT_VERSION -> $ver"
-  ok "The distortion script updated itself ($SCRIPT_VERSION -> $ver); continuing with the new one"
-  DS_REEXEC=1 exec "$DS_BIN" "$@"
-}
-
-# apply_script_changes manual|nightly: after refresh_script, the new script's configuration (compose file, timer) is
-# written and what changed is restarted, as `distortion apply` does. A run that a call put off is made up for by the
-# next one: state/script still names the script before. When do_update has started the configuration, what is left
-# restarts nothing and waits for no call. The caller holds the lock.
-apply_script_changes() {
-  if [[ ${DS_REEXEC:-0} != 1 && $(cat "$DS_DIR/state/script" 2>/dev/null) == "$(script_id)" ]]; then return 0; fi
-  if [[ $CONFIGURATION_RUNS == 0 ]] && put_off "$1"; then return 0; fi
-  step "Bringing this server up to script $SCRIPT_VERSION"
-  rewrite_configuration
-  ok "Configuration written; what changed was restarted"
-}
-# rewrite_configuration: this script's configuration over the one an earlier script wrote. An optional part that
-# does not start with it is dropped, with a warning; it never stops the command.
-rewrite_configuration() {
-  if [[ $CONFIGURATION_RUNS == 0 ]]; then
-    render_all
-    prepare_dirs
-    stack_up --remove-orphans >/dev/null
-  fi
-  open_swarm_port || true
-  install_timer >/dev/null 2>&1 || true
-  configuration_done
-  history_log "configuration rewritten by script $SCRIPT_VERSION"
-}
-# script_id -> the script that runs, as state/script names it: its number and the sum of its file. The number is raised
-# by hand, so another script can have the same one.
-script_id() { printf '%s %s\n' "$SCRIPT_VERSION" "$SCRIPT_SUM"; }
-# configuration_done: everything this script's configuration consists of is written and started. The files alone do
-# not say so: the address watch writes them too, and starts LiveKit only.
-configuration_done() { script_id >"$DS_DIR/state/script"; }
 
 # mirror_fetch: ask the p2p service to look for new desktop clients now (it also does every five minutes) and print
 # a one-line summary of what it holds. Fails on a p2p image older than this command.
@@ -3746,19 +4128,21 @@ cmd_status() {
 }
 
 cmd_uninstall() {
+  local ids unit
   need_root
   load_env || true
   step "Uninstall Distortion"
-  confirm "Stop and remove the Distortion containers, the nightly timer and the distortion command?" n || exit 0
-  systemctl disable --now distortion-nightly.timer distortion-ipwatch.timer distortion-traffic.timer >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/distortion-nightly.service /etc/systemd/system/distortion-nightly.timer \
-    /etc/systemd/system/distortion-ipwatch.service /etc/systemd/system/distortion-ipwatch.timer \
-    /etc/systemd/system/distortion-traffic.service /etc/systemd/system/distortion-traffic.timer
+  agree "Stop and remove the Distortion containers, the nightly timer and the distortion command?" || exit 0
+  # One at a time: systemctl turns none of them off when one of them is not there.
+  for unit in distortion-{nightly,ipwatch,traffic}.timer distortion-resume.service; do
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+  done
+  rm -f /etc/systemd/system/distortion-{nightly,ipwatch,traffic}.{service,timer} /etc/systemd/system/distortion-resume.service
   systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed 'distortion-*' >/dev/null 2>&1 || true
   if [[ -f $DS_DIR/compose.yml && -f $DS_DIR/state/images.env ]]; then
     DS_ALL_PROFILES=1 dc down --remove-orphans >/dev/null 2>&1 || true
   fi
-  local ids
   ids=$(docker ps -aq --filter "label=com.docker.compose.project=distortion" 2>/dev/null || true)
   # shellcheck disable=SC2086 # one id per word
   [[ -z $ids ]] || docker rm -f $ids >/dev/null
@@ -3768,7 +4152,7 @@ cmd_uninstall() {
   say ""
   say "  ${B}$DS_DIR still holds all accounts, messages, backups and the server's keys.${R}"
   say "  Deleting it cannot be undone."
-  if [[ $HAVE_TTY == 1 && -n ${GATEWAY_DOMAIN:-} ]]; then
+  if [[ $HAVE_TTY == 1 && $ASSUME_YES == 0 && -n ${GATEWAY_DOMAIN:-} ]]; then
     ask "To delete it too, type the gateway name ($GATEWAY_DOMAIN); anything else keeps it" ""
     if [[ $REPLY == "$GATEWAY_DOMAIN" ]]; then rm -rf -- "${DS_DIR:?}"; ok "Deleted $DS_DIR"; return; fi
   fi
@@ -3875,16 +4259,19 @@ first_pins() {
   load_pins
 }
 
-# first_start: the new server's parts. Buffered streaming is offered after it (buffer_offer), so a new server has no
-# buffer here; only an unfinished install whose .env already has it on does. That buffer is started on its own, and
-# one that cannot be started, or does not become healthy within a minute, is removed again as `distortion buffer on`
-# does: the install goes on without it.
+# first_start: the new server's parts; an optional one that cannot be started is off, and the install goes on.
+# Buffered streaming is offered after it (buffer_offer), so a new server has no buffer here; only an unfinished install
+# whose .env already has it on does. That buffer must also become healthy within a minute, or it is removed again as
+# `distortion buffer on` does.
 first_start() {
   step "Starting"
   required_up --remove-orphans
-  if wait_healthy 300; then ok "All services healthy"
-  else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
-  comp_enabled buffer || return 0
+  if wait_healthy; then ok "All services healthy"
+  else warn "Not ready after $((HEALTH_SECONDS / 60)) minutes: $(unhealthy_list). See: distortion status"; fi
+  if ! comp_enabled buffer; then
+    optional_up || optional_drop "${OPTIONAL_FAILED[@]}"
+    return 0
+  fi
   if optional_up && buffer_wait 60; then ok "Buffered streaming is on: $(buffer_summary)."; return 0; fi
   say "  The buffer's last lines:"
   docker logs --tail 20 distortion-buffer 2>&1 | sed 's/^/    /' >&2 || true
@@ -3894,20 +4281,17 @@ first_start() {
 }
 
 # install_again: the installer run on a server that is installed. That is how a server gets what a newer script
-# brings: this script becomes the distortion command, its configuration is written and what changed is restarted (as
-# `distortion update` does after the script changed), and buffered streaming is offered where it is off. The images
-# stay as they are: `distortion update` gets new ones. Running it twice changes nothing the second time.
+# brings: its configuration and the versions it names start as one trial, this script becomes the distortion command,
+# and buffered streaming is offered where it is off. Our own images stay as they are: `distortion update` gets new
+# ones. Running it twice changes nothing the second time.
 install_again() {
-  if [[ $NOW == 0 ]] && livekit_busy; then
-    die "A call is live, and this restarts what the new script changes. Run it again when the call has ended, or add --now (it can drop the call). Nothing was changed."
-  fi
   lock_or_die
+  REFUSAL="A call is live, and this restarts what the new script changes. Run it again when the call has ended, or add --now (it can drop the call). Nothing was changed."
+  no_call
   step "Bringing this server up to script $SCRIPT_VERSION"
-  install_self
-  rewrite_configuration
-  ok "Configuration written; what changed was restarted"
-  if wait_healthy 300; then ok "All services healthy"
-  else warn "Not ready after 5 minutes: $(unhealthy_list). See: distortion status"; fi
+  bring_configuration asked || die "This server does not run with script $SCRIPT_VERSION, so it is back on the version before. See: distortion status"
+  if wait_healthy; then ok "All services healthy"
+  else warn "Not ready after $((HEALTH_SECONDS / 60)) minutes: $(unhealthy_list). See: distortion status"; fi
   buffer_offer_safe
   traffic_offer_safe
   cmd_status
@@ -4008,15 +4392,16 @@ usage() {
 Distortion self-host ($SCRIPT_VERSION)
 
 Install:   curl -fsSL $SCRIPT_URL | sudo bash
-           On a server that is installed, the same command brings it up to this script: it replaces the distortion
-           command, writes the new configuration, and offers buffered streaming where it is off and traffic
+           On a server that is installed, the same command brings it up to this script: it writes the new
+           configuration, replaces the distortion command, and offers buffered streaming where it is off and traffic
            limits where it has not asked before.
 
 After installing (as root):
   distortion status              what runs, image versions, recent events
   distortion check               is there an update?
   distortion update [--now]      update now; --now even during a call
-  distortion rollback [--now]    back to the version before the last update, with its data
+  distortion rollback [--now] [--yes]
+                                 back to the version before the last update, with its data
   distortion backup [--now]      copy the data now (a few seconds of downtime)
   distortion export-keys         a password-protected copy of the server's keys, to keep elsewhere
   distortion tune                show and apply the server-wide network settings for calls
@@ -4030,15 +4415,29 @@ After installing (as root):
                                  traffic limits: what was used of the day's and the month's limit; set asks for
                                  them (your provider's monthly limit, and a daily one); off removes them
   distortion apply [--now]       rewrite the configuration from $DS_DIR/.env and restart what changed
-  distortion self-update         get the newest version of this script
+  distortion self-update [--now] get the newest version of this script and its configuration
   distortion optimize [options]  preview/apply VPS tuning (see optimize --help)
-  distortion uninstall           remove (keeps your data unless you confirm)
+  distortion uninstall [--yes]   remove (keeps your data unless you confirm)
 
-Options:  --yes   take every default and the answers given as environment variables (see README)
+Options:  --yes   yes to what the command asks; for the rest the defaults and the answers given as environment
+                  variables (see README)
 EOF
 }
 
+# run_released arguments…: read from a pipe (curl … | sudo bash) this script is not on the disk, and it may come from
+# another place than the one servers follow. The released script is fetched and does everything in its place.
+run_released() {
+  local code=0
+  command -v curl >/dev/null || die "'curl' is missing. On Debian/Ubuntu: apt-get install -y curl"
+  RELEASED=$(mktemp)
+  trap 'rm -f -- "$RELEASED"' EXIT
+  fetch_script "$RELEASED" || die "Could not download $SCRIPT_URL. Run the same command again."
+  bash "$RELEASED" "$@" </dev/null || code=$?
+  exit "$code"
+}
+
 main() {
+  if [[ -z $SCRIPT_FILE ]]; then run_released "$@"; fi
   if [[ ${1:-} == optimize ]]; then shift; cmd_optimize "$@"; return; fi
   DS_ARGS=("$@")
   local cmd=install arg rest=()
@@ -4047,12 +4446,16 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --now) NOW=1 ;;
       -h|--help|help) usage; return ;;
-      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune|buffer|traffic)
+      install|status|check|update|nightly|rollback|backup|autoupdate|apply|self-update|uninstall|ipwatch|export-keys|tune|buffer|traffic|resume)
         if [[ ${#rest[@]} == 0 && $cmd == install && $arg != install ]]; then cmd=$arg; else rest+=("$arg"); fi ;;
       *) if [[ $cmd == autoupdate || $cmd == buffer || $cmd == traffic ]]; then rest+=("$arg"); else usage; die "Unknown option: $arg"; fi ;;
     esac
   done
   trap 'on_error $LINENO' ERR
+  trap on_exit EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   open_tty
   case $cmd in
     install|rollback|uninstall|self-update|export-keys|tune)
@@ -4088,6 +4491,7 @@ main() {
     tune) cmd_tune ;;
     buffer) cmd_buffer "${rest[@]}" ;;
     traffic) cmd_traffic "${rest[@]}" ;;
+    resume) cmd_resume ;;
   esac
 }
 
