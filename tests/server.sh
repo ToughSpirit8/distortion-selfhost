@@ -609,12 +609,14 @@ part_earlier() {
   bash "$REPO/uninstall.sh" --yes >/dev/null 2>&1
 
   step "A server whose script calls external-integrations gifs"
-  publish gateway one
+  publish gateway one; publish external-integrations one
   docker tag "$HUB/distortion-external-integrations:one" "$HUB/distortion-gifs:main" && docker push -q "$HUB/distortion-gifs:main" >/dev/null || exit 2
   cp "$T/gifs.sh" "$T/main.sh"
   run from_a_pipe main
   check "it is installed" soon 120 works
-  check "with that part" docker exec distortion-gifs true
+  publish gateway two
+  run distortion update
+  check "its update starts that part" soon 30 docker exec distortion-gifs true
   cp "$T/one.sh" "$T/main.sh"; offer two
   night
   check "every part works" works
