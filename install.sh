@@ -43,11 +43,10 @@ file_sum() { sha256sum <"$1" | cut -d' ' -f1; }
 # may take the file's place while this one still runs.
 SCRIPT_FILE=${BASH_SOURCE[0]:-} SCRIPT_SUM=""
 if [[ -f $SCRIPT_FILE ]]; then SCRIPT_SUM=$(file_sum "$SCRIPT_FILE"); else SCRIPT_FILE=""; fi
-# The release swarm: the TCP port where other Distortion servers connect to fetch and give a new desktop client
-# (BitTorrent between servers; only what the release key signed is taken or served).
+# The release swarm: the UDP port (QUIC) where other Distortion servers and desktop clients connect to fetch and give a
+# new desktop client; only what the release key signed is taken or served.
 SWARM_PORT=6881
 # Images to pin. The chat key holder runs the gateway's image (command keyholder), so it updates with the gateway.
-# external-integrations was called gifs until 2026-12-30 (image distortion-gifs): see load_pins and comp_ref.
 COMPONENTS=(gateway chat-relay p2p external-integrations livekit caddy buffer)
 # Parts a server works without. One that cannot be found, downloaded or started warns and stays off: it never stops
 # an install, an update or a rollback, and it does not count for the server's health.
@@ -227,7 +226,7 @@ load_env() { load_kv "$DS_DIR/.env"; }
 load_pins() {
   local c
   for c in "${COMPONENTS[@]}"; do printf -v "PIN_$(comp_var "$c")" '%s' ""; done
-  # The name of external-integrations before 2026-12-30: a file written by an older script, or a copy of one.
+  # An earlier script called external-integrations gifs.
   PIN_GIFS=""
   load_kv "$DS_DIR/state/images.env" || true
   PIN_EXTERNAL_INTEGRATIONS=${PIN_EXTERNAL_INTEGRATIONS:-$PIN_GIFS}
@@ -1011,10 +1010,9 @@ firewall_rules() { printf '%s\n' 80/tcp 443/tcp 7881/tcp "$SWARM_PORT/udp" "$DIS
 open_ports() { printf '%s\n' tcp:80 tcp:443 tcp:7881 "udp:$SWARM_PORT" "udp:$DISTORTION_TURN_UDP_PORT" udp:50000-51000 udp:30000-40000; }
 PROVIDER=""
 
-# The release swarm (2026-12-18: iroh, which is QUIC over UDP; BitTorrent on TCP $SWARM_PORT before that). Servers and
-# desktop clients reach this one directly on UDP $SWARM_PORT where it is open, and always through the server's own
-# relay, which is behind the gateway's HTTPS name: nothing has to be opened for it to work, the port only makes it
-# faster.
+# The release swarm (iroh, which is QUIC over UDP). Servers and desktop clients reach this one directly on UDP
+# $SWARM_PORT where it is open, and always through the server's own relay, which is behind the gateway's HTTPS name:
+# nothing has to be opened for it to work, the port only makes it faster.
 # swarm_listens: whether the p2p container may publish the swarm port: it already does, or nothing else on this
 # server holds it. Otherwise the server is reached through its relay only.
 swarm_listens() {
@@ -1023,8 +1021,8 @@ swarm_listens() {
 }
 
 # open_swarm_port: on a server installed before, open the swarm's port in the local firewall without asking, and only
-# where the owner already let this script open the call ports (the 7881 rule is there); the TCP rule of the
-# BitTorrent days goes. A hosting provider's firewall is outside the server.
+# where the owner already let this script open the call ports (the 7881 rule is there); the TCP rule that an earlier
+# script added goes. A hosting provider's firewall is outside the server.
 open_swarm_port() {
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
     if ufw status 2>/dev/null | grep -qE '^7881(/tcp)? +ALLOW'; then
@@ -1326,7 +1324,7 @@ summary() {
 # ================================================================ host tuning for calls
 
 # The server-wide settings Distortion offers, as name|minimum|why. Values are only ever raised: a larger value the
-# owner already set is kept. Measured on the small production hosts (2026-12-08/11).
+# owner already set is kept. Measured on small hosts.
 TUNING=(
   "net.core.rmem_default|4194304|UDP receive buffer every socket gets; LiveKit never sets its own, and 208 KB dropped packets in calls"
   "net.core.rmem_max|8388608|largest receive buffer a program may ask for"
@@ -1359,8 +1357,8 @@ host_tuning() {
     printf '  %-34s %-12s %-12s %s\n' "$name" "$(human "$cur")" "$(human "$new")" "$why" >&2
     lines+=("$name = $new")
   done
-  # BBR: TCP only (signalling, TURN over TLS, the 7881 fallback). Media is UDP and untouched; measured 2026-12-11: no
-  # reordering or loss under fq_codel or fq on an unsaturated link. The packet scheduler is left as it is.
+  # BBR: TCP only (signalling, TURN over TLS, the 7881 fallback). Media is UDP and untouched; measured: no reordering
+  # or loss under fq_codel or fq on an unsaturated link. The packet scheduler is left as it is.
   cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
   modprobe tcp_bbr >/dev/null 2>&1 || true
   avail=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
@@ -1751,7 +1749,7 @@ $binds
       # Client mirror (Stable desktop releases spread peer to peer): current and previous release of each platform,
       # about 0.4 GB today; older blobs are deleted on every pass.
       P2p__Updates__MaxBytes: "1073741824"
-      # The release swarm (servers pass a new client on to each other by BitTorrent): at most 20 GiB sent a day.
+      # The release swarm (servers pass a new client on to each other): at most 20 GiB sent a day.
 $swarm_env
       Network__TrustedProxies__0: 172.16.0.0/12
 ${swarm_ports}    volumes:
@@ -1853,9 +1851,9 @@ EOF
 }
 
 # The external-integrations service: GIFs and stickers (the providers, each person's library and the shared files) and
-# the download services for sounds from links. It was called gifs until 2026-12-30. Only the gateway
-# reaches it (the `gifs` network); it reaches the GIF providers through `default`. Its folder is the one the
-# gateway kept GIFs in, so nothing is moved and the snapshots of data/gateway keep covering it; same user (1654).
+# the download services for sounds from links. Only the gateway reaches it (the `gifs` network); it reaches the GIF
+# providers through `default`. Its folder is the one the gateway kept GIFs in, so nothing is moved and the snapshots of
+# data/gateway keep covering it; same user (1654).
 gifs_service_yaml() {
   cat <<EOF
   external-integrations:
@@ -2615,8 +2613,8 @@ traffic_size_text() {
 traffic_gb_text() { tenths $(($1 / (TRAFFIC_GB / 10))); }
 
 # traffic_provider_defaults provider -> usual monthly GB (0: no usual limit)|out, both or ask|one line about it.
-# Read from each hoster's public pages on 2026-12-27. Plans differ, so the number is only what the question
-# suggests: the owner's own plan decides.
+# Read from each hoster's public pages. Plans differ, so the number is only what the question suggests: the owner's own
+# plan decides.
 traffic_provider_defaults() {
   case $1 in
     hetzner) printf '%s' "20000|out|Hetzner Cloud includes 20 TB a month in Europe; in Ashburn, Hillsboro and Singapore 0.5 to 8 TB, by plan (Console → the server → Graphs). Outgoing traffic counts." ;;
