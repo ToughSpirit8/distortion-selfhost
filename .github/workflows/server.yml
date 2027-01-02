@@ -1,0 +1,38 @@
+# install.sh and uninstall.sh: their own tests, and tests/server.sh on fresh Ubuntu servers, each part on a server of its
+# own. It runs for every branch, so that a change is tested before it reaches `main`. It only tests: servers follow the
+# tag `servers`, and a person moves that tag (README, "Updates and backups").
+name: server
+on:
+  push:
+    branches: ["**"]
+    paths: ["install.sh", "uninstall.sh", "vps-optimize.sh", "tests/*.sh", ".github/workflows/server.yml"]
+  pull_request:
+    paths: ["install.sh", "uninstall.sh", "vps-optimize.sh", "tests/*.sh", ".github/workflows/server.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker run --rm -v "$PWD:/repo:ro" -w /repo koalaman/shellcheck:v0.10.0 -S warning install.sh uninstall.sh vps-optimize.sh tests/*.sh
+      - name: The tests that need no server
+        run: |
+          for test in optimize prompts configuration integrations buffer traffic uninstall; do
+            echo "== $test"
+            docker run --rm -e VPS_OPTIMIZE_TEST_CONTAINER=1 -v "$PWD:/repo:ro" ubuntu:24.04 bash "/repo/tests/$test.sh"
+          done
+
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+        part: [updates, failures, cut-off, calls, earlier]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo DS_TEST_SERVER=throwaway bash tests/server.sh ${{ matrix.part }}
