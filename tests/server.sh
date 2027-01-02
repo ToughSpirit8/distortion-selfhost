@@ -243,7 +243,7 @@ part_updates() {
 }
 
 part_failures() {
-  version one; version two "$AUDIO 501/"
+  version one; version two "$AUDIO 501/"; version three "$AUDIO 503/"
   version broken 's/^port: 7880$/port: 7890/'
   local before
 
@@ -308,6 +308,17 @@ part_failures() {
   look; run distortion apply
   check "without it apply ends well" test "$CODE" = 0
   check "and starts nothing again" untouched "${REQUIRED[@]}"
+
+  step "A night with a setting from which no configuration can be written"
+  sed -i 's/^DISTORTION_GATEWAY_BIND=.*/DISTORTION_GATEWAY_BIND=here/' "$D/.env"
+  offer three; look; night
+  check "every part works" works
+  check "LiveKit and Caddy ran on" untouched livekit caddy
+  check "history.log says why" said "DISTORTION_GATEWAY_BIND in $D/.env: 'here' is not an IPv4 address"
+  check "the newer script is not skipped for it" not skipped_script three
+  cp "$T/env" "$D/.env"; night
+  check "it arrives once the setting is right" command_is three
+  check "every part works" works
 }
 
 # ---- a run that is cut off

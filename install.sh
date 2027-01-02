@@ -1888,7 +1888,18 @@ $acme
 EOF
 }
 
+# wrong_bind -> the first address in DISTORTION_GATEWAY_BIND that is not one; 1 when all of them are
+wrong_bind() {
+  local address
+  for address in ${DISTORTION_GATEWAY_BIND//,/ }; do
+    if ! valid_ipv4 "$address"; then printf '%s' "$address"; return 0; fi
+  done
+  return 1
+}
+
 render_compose() {
+  local wrong
+  if wrong=$(wrong_bind); then die "DISTORTION_GATEWAY_BIND: '$wrong' is not an IPv4 address."; fi
   # The gateway calls LiveKit's server API at the public voice name. With the bundled Caddy that name resolves, inside
   # the gateway, to this host, so the call stays on the machine instead of leaving and coming back.
   local hosts=""
@@ -1912,7 +1923,6 @@ render_compose() {
       P2p__Swarm__RelayUrl: https://$GATEWAY_DOMAIN"
   local binds="" address
   for address in ${DISTORTION_GATEWAY_BIND//,/ }; do
-    valid_ipv4 "$address" || die "DISTORTION_GATEWAY_BIND: '$address' is not an IPv4 address."
     binds+="      - \"$address:8082:8080\"
 "
   done
@@ -3667,8 +3677,13 @@ follow_script() {
 # data is copied first when a new image will write it. 0: the change runs and stays. 1: nothing has changed, or the
 # version before runs again; a person's command may end here (give_up).
 change_to() {
-  local kind=$1 mode=$3 copy=""
+  local kind=$1 mode=$3 copy="" wrong
   local -n _ct_next=$2
+  # Nobody can write a configuration from such a setting, which says nothing about the new version.
+  if wrong=$(wrong_bind); then
+    give_up "$mode" "DISTORTION_GATEWAY_BIND in $DS_DIR/.env: '$wrong' is not an IPv4 address. Nothing was changed."
+    return 1
+  fi
   note_down
   if [[ ${_ct_next[gateway]} != "$(comp_pin gateway)" || ${_ct_next[chat-relay]} != "$(comp_pin chat-relay)" ]]; then
     if ! stop_writers || ! copy=$(take_snapshot pre-update 3); then
