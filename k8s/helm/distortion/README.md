@@ -171,7 +171,7 @@ chart version you have, from `helm list`; another one would update the servers a
 ```sh
 for n in 0 1 2; do kubectl patch pvc data-distortion-$n -p '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'; done
 kubectl delete statefulset distortion --cascade=orphan   # the pods keep running
-helm upgrade distortion oci://ghcr.io/toughspirit8/charts/distortion --version 0.1.0 \
+helm upgrade distortion oci://ghcr.io/toughspirit8/charts/distortion --version 0.1.1 \
   --reset-then-reuse-values --set storage.size=50Gi
 ```
 
