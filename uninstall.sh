@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Distortion self-host: remove everything.
 #
-#   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/uninstall.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/uninstall.sh | sudo bash
 #   … | sudo bash -s -- --yes      no question
 #
 # Removes the containers the installer made (no other container, and no named volume), their networks and images,

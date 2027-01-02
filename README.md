@@ -3,7 +3,7 @@
 Run your own Distortion server (voice, video and end-to-end encrypted chat) on one Linux machine with a single command. It keeps itself updated.
 
 > **Status: preview.** Only development builds are published so far. To try them, add `DS_TAG=develop`:
-> `curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo DS_TAG=develop bash`.
+> `curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo DS_TAG=develop bash`.
 > Such a test server follows development builds every night. Without `DS_TAG`, the installer stops with
 > "… is not published on Docker Hub yet" until the first release, and keeps your answers for the next run.
 
@@ -12,7 +12,7 @@ Run your own Distortion server (voice, video and end-to-end encrypted chat) on o
 On a fresh Ubuntu or Debian server:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo bash
 ```
 
 The script guides you step by step:
@@ -26,7 +26,7 @@ The script guides you step by step:
 Prefer to read the script before running it?
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh
+curl -fsSLO https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh
 less install.sh
 sudo bash install.sh
 ```
@@ -37,13 +37,13 @@ You can tune an Ubuntu **24.04 or 26.04 systemd VPS** without installing
 Distortion. Preview the changes first:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash -s -- optimize --dry-run
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo bash -s -- optimize --dry-run
 ```
 
 Apply the baseline:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash -s -- optimize --apply
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo bash -s -- optimize --apply
 ```
 
 This removes unused kdump/crashkernel memory reservation, creates 2 GiB swap if
@@ -307,7 +307,7 @@ If an installation stops halfway, run the install command again. It continues wh
 To remove Distortion and all of its data from a server:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/uninstall.sh | sudo bash
 ```
 
 It asks you to type `delete` first. This cannot be undone: every account, message, file, backup and the server's keys are deleted. For a run without questions, add `-s -- --yes` after `bash`.
@@ -358,7 +358,7 @@ updates and going back.
 Give the answers as environment variables and add `--yes`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo \
+curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo \
   DOMAIN_MODE=own GATEWAY_DOMAIN=gateway.example.com ACME_EMAIL=you@example.com \
   bash -s -- --yes
 ```

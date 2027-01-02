@@ -2,7 +2,7 @@
 # shellcheck disable=SC1091 # /etc/os-release is read on the server, not at lint time
 # Distortion self-host: installer and manager.
 #
-#   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh | sudo bash
 #
 # Run on a server that is installed, it brings that server up to this script: the command, the configuration, and
 # the offers of buffered streaming and of traffic limits where they were not answered yet.
@@ -27,9 +27,11 @@
 
 set -Eeuo pipefail
 
+# The tag `servers` says which commit servers run; `main` may be ahead of it. A script older than the tag's first one
+# takes install.sh from `main`, and that one then asks the tag.
 SCRIPT_VERSION="2026-12-31.1"
-SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/install.sh"
-OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/main/vps-optimize.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/install.sh"
+OPTIMIZER_URL="https://raw.githubusercontent.com/ToughSpirit8/distortion-selfhost/refs/tags/servers/vps-optimize.sh"
 OPTIMIZER_SHA256="9ac123d57fc48959b21ff5e68cc2c9b77dd1432acad30a7ac0251f15400f7cdc"
 DS_DIR="${DS_DIR:-/opt/distortion}"
 DS_BIN="/usr/local/bin/distortion"
