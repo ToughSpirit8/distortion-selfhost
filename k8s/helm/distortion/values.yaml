@@ -53,9 +53,9 @@ extraEnv: {}
 resources: {}
 
 images:
-  gateway: docker.io/toughspirit/distortion-gateway:0.9.85483@sha256:81455d36578c6d8faf8b7651a66e9d916b0b19d4216f89b20d2d6bab66cd2936
-  p2p: docker.io/toughspirit/distortion-p2p:0.9.84614@sha256:9564fa9d63bc6ee1e7a9dcaca1d7973ec3f77dc19d6742d8d076fb5ce45ff943
-  externalIntegrations: docker.io/toughspirit/distortion-external-integrations:0.9.85478@sha256:4ad89b201d18a540dc5c1cb390660145b875d4bee76c802008ea40d3a8803066
-  buffer: docker.io/toughspirit/distortion-buffer:4c850cf6@sha256:6d2c16c6148727469ffcaef4cd212885e226ef5259d4af24db075f03956002d4
+  gateway: docker.io/toughspirit/distortion-gateway:0.9.87318@sha256:88c67d3c5fe2e62de93b06771c42815f06bd9ad332c8156ff4e6ac0520ababbe
+  p2p: docker.io/toughspirit/distortion-p2p:0.9.87270@sha256:b310321bd99e0038f5c165ea17015fd1330254892874b650a6058407af4f75a9
+  externalIntegrations: docker.io/toughspirit/distortion-external-integrations:0.9.87270@sha256:30f76b828b721420271147f8f16eb7ce5fc84b91b63e691f5d4981363e8521ea
+  buffer: docker.io/toughspirit/distortion-buffer:0.9.87270@sha256:c292ec447ca7711587e9160bd92a36d39128836af36dcf1530b75628a2c23b0a
   chatRelay: docker.io/evoluhq/relay:4.2.14@sha256:5c3659fca1232110c0082f35ee68209f320f6b43435b01693e63fb1c52ef5dc3
   livekit: docker.io/livekit/livekit-server:v1.13.5@sha256:3497163e15c48fef6e7830c78716f9e9d5edc28abf7aa90b61c86e93bbc306b1
